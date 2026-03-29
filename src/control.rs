@@ -245,9 +245,26 @@ pub fn run_control_plane(
                     continue;
                 }
 
-                // Wait for the first successful response.
-                match resp_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                    Ok(Ok(token)) => {
+                // Drain responses from all workers until one succeeds or all fail.
+                // With N workers, up to N-1 will reply Err (they don't own the join code).
+                let mut result: Option<Result<u32, String>> = None;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                for _ in 0..worker_count {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    match resp_rx.recv_timeout(remaining) {
+                        Ok(Ok(token)) => {
+                            result = Some(Ok(token));
+                            break; // success — stop waiting
+                        }
+                        Ok(Err(e)) => {
+                            result = Some(Err(e)); // keep trying
+                        }
+                        Err(_) => break, // timeout
+                    }
+                }
+
+                match result {
+                    Some(Ok(token)) => {
                         let body = serde_json::to_string(&JoinResponse {
                             session_token: format!("{:#010x}", token),
                         })
@@ -263,11 +280,11 @@ pub fn run_control_plane(
                             .with_status_code(200);
                         let _ = request.respond(response);
                     }
-                    Ok(Err(e)) => {
+                    Some(Err(e)) => {
                         respond_error(request, 404, &e);
                     }
-                    Err(_) => {
-                        respond_error(request, 404, "join code not found");
+                    None => {
+                        respond_error(request, 504, "worker timeout");
                     }
                 }
             }

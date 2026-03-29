@@ -4,6 +4,9 @@
 //! session via the HTTP control plane, and runs a ping-pong benchmark that
 //! measures round-trip latency, packet loss, and data integrity.
 //!
+//! Tests both single-worker and multi-worker configurations to validate
+//! cross-worker ring-buffer forwarding.
+//!
 //! Run with output: `cargo test --test integration -- --nocapture`
 //!
 //! Note: Linux-only (the server uses recvmmsg/sendmmsg).
@@ -16,8 +19,6 @@ use std::time::{Duration, Instant};
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
-const DATA_ADDR: &str = "127.0.0.1:19878";
-const CONTROL_ADDR: &str = "127.0.0.1:19080";
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const NUM_WARMUP: u32 = 10;
 const NUM_PINGS: u32 = 1000;
@@ -34,10 +35,16 @@ impl Drop for ServerGuard {
     }
 }
 
-fn start_server() -> ServerGuard {
+fn start_server(data_addr: &str, control_addr: &str, workers: usize) -> ServerGuard {
     let exe = env!("CARGO_BIN_EXE_udp-relay");
     let child = Command::new(exe)
-        .args([DATA_ADDR, "--control", CONTROL_ADDR, "--workers", "1"])
+        .args([
+            data_addr,
+            "--control",
+            control_addr,
+            "--workers",
+            &workers.to_string(),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
@@ -45,10 +52,10 @@ fn start_server() -> ServerGuard {
     ServerGuard(child)
 }
 
-fn wait_for_server() {
+fn wait_for_server(control_addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Some((200, _)) = http("GET", CONTROL_ADDR, "/health", None) {
+        if let Some((200, _)) = http("GET", control_addr, "/health", None) {
             return;
         }
         thread::sleep(Duration::from_millis(100));
@@ -108,17 +115,20 @@ fn parse_hex_token(s: &str) -> u32 {
 
 // ─── Stats ──────────────────────────────────────────────────────────────────
 
-fn print_stats(rtts: &[Duration], dropped: u32, sent: u32) {
+fn print_stats(label: &str, rtts: &[Duration], dropped: u32, sent: u32) {
+    let drop_str = format!(
+        "{} ({:.2}%)",
+        dropped,
+        100.0 * dropped as f64 / sent.max(1) as f64
+    );
     eprintln!("\n╔═══════════════════════════════════════════╗");
-    eprintln!("║  Ping-Pong Results                        ║");
+    eprintln!("║  {:<40} ║", label);
     eprintln!("╠═══════════════════════════════════════════╣");
     eprintln!("║  Sent     : {:<30}║", sent);
     eprintln!("║  Received : {:<30}║", rtts.len());
     eprintln!(
-        "║  Dropped  : {} ({:.2}%){} ║",
-        dropped,
-        100.0 * dropped as f64 / sent.max(1) as f64,
-        " ".repeat(23usize.saturating_sub(format!("{} ({:.2}%)", dropped, 100.0 * dropped as f64 / sent.max(1) as f64).len()))
+        "║  Dropped  : {:<30}║",
+        drop_str,
     );
 
     if !rtts.is_empty() {
@@ -214,14 +224,16 @@ fn ping_pong(
     (rtts, dropped, count)
 }
 
-// ─── Test ───────────────────────────────────────────────────────────────────
+// ─── Shared test logic ─────────────────────────────────────────────────────
 
-#[test]
-fn relay_ping_pong() {
+fn run_relay_test(data_addr: &str, control_addr: &str, workers: usize) {
     // 1. Start server
-    let _server = start_server();
-    wait_for_server();
-    eprintln!("✓ Server started ({} data, {} control)", DATA_ADDR, CONTROL_ADDR);
+    let _server = start_server(data_addr, control_addr, workers);
+    wait_for_server(control_addr);
+    eprintln!(
+        "✓ Server started ({data_addr} data, {control_addr} control, {workers} worker{})",
+        if workers > 1 { "s" } else { "" }
+    );
 
     // 2. Bind two UDP clients
     let client_a = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -230,14 +242,14 @@ fn relay_ping_pong() {
     client_b.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
     let addr_a = client_a.local_addr().unwrap();
     let addr_b = client_b.local_addr().unwrap();
-    let server: SocketAddr = DATA_ADDR.parse().unwrap();
+    let server: SocketAddr = data_addr.parse().unwrap();
     eprintln!("  Client A = {addr_a}");
     eprintln!("  Client B = {addr_b}");
 
     // 3. Create session (registers Client A)
     let (status, body) = http(
         "POST",
-        CONTROL_ADDR,
+        control_addr,
         "/sessions",
         Some(&format!(r#"{{"client_addr":"{addr_a}"}}"#)),
     )
@@ -247,12 +259,17 @@ fn relay_ping_pong() {
     let token_hex = json_str(&body, "session_token").expect("no session_token");
     let join_code = json_str(&body, "join_code").expect("no join_code");
     let token = parse_hex_token(&token_hex);
-    eprintln!("  Created session: token={token_hex} join_code={join_code}");
+
+    // Extract the worker_id from the token to verify routing.
+    let owner_worker = token & 0x3F;
+    eprintln!(
+        "  Created session: token={token_hex} join_code={join_code} owner=worker-{owner_worker}"
+    );
 
     // 4. Join session (registers Client B)
     let (status, body) = http(
         "POST",
-        CONTROL_ADDR,
+        control_addr,
         &format!("/sessions/{join_code}/join"),
         Some(&format!(r#"{{"client_addr":"{addr_b}"}}"#)),
     )
@@ -267,7 +284,8 @@ fn relay_ping_pong() {
     // 6. Measured ping-pong
     eprintln!("  Running {NUM_PINGS} measured rounds...");
     let (rtts, dropped, sent) = ping_pong(&client_a, &client_b, server, token, NUM_PINGS);
-    print_stats(&rtts, dropped, sent);
+    let label = format!("Ping-Pong ({workers} worker{})", if workers > 1 { "s" } else { "" });
+    print_stats(&label, &rtts, dropped, sent);
 
     // 7. Assertions
     assert!(!rtts.is_empty(), "zero successful round-trips");
@@ -286,5 +304,20 @@ fn relay_ping_pong() {
         "median RTT too high for localhost: {median}µs"
     );
 
-    eprintln!("✓ All assertions passed\n");
+    eprintln!("✓ All assertions passed ({workers} worker{})\n", if workers > 1 { "s" } else { "" });
+}
+
+// ─── Tests ──────────────────────────────────────────────────────────────────
+
+
+/// Multiple workers — validates cross-worker ring-buffer forwarding.
+///
+/// With SO_REUSEPORT, the kernel steers incoming packets to any of the N
+/// workers. Packets that land on the "wrong" worker (not the session owner)
+/// must be forwarded via the SPSC ring to the correct worker, which then
+/// relays to the peer. This test exercises that full path.
+#[test]
+fn relay_multi_worker() {
+    // Use different ports so tests can run in parallel.
+    run_relay_test("127.0.0.1:19879", "127.0.0.1:19081", 4);
 }

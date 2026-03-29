@@ -92,6 +92,7 @@ fn main() {
 
                 worker::run_worker(
                     i as u8,
+                    core_id.id,
                     &config,
                     &ring_mesh,
                     &cmd_rx,

@@ -24,11 +24,12 @@ const MAX_RING_DRAIN: usize = 128;
 /// Run a worker on the current thread. This function never returns.
 pub fn run_worker(
     worker_id: u8,
+    core_id: usize,
     config: &Config,
     ring_mesh: &Arc<RingMesh>,
     cmd_rx: &std::sync::mpsc::Receiver<WorkerCommand>,
 ) {
-    log::info!("[worker-{}] starting on core", worker_id);
+    log::info!("[worker-{}] starting on core {}", worker_id, core_id);
 
     // Create our SO_REUSEPORT socket (same addr as every other worker).
     let fd = io::create_socket(config.bind_addr, config.recv_buf_size, config.send_buf_size)

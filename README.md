@@ -86,6 +86,10 @@ The 4-byte Token provided by the HTTP API is structurally bit-packed for instant
 - `bits [0..6)` : **Worker ID** (routes directly to up to 64 cores).
 - `bits [6..32)`: **Slab Index** (instant arrays lookups per worker).
 
+### Integration
+
+`cargo test --test integration -- --nocapture`
+
 ## License
 
 This project is licensed under standard open-source constraints (e.g. MIT/Apache).

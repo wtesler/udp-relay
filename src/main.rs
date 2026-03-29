@@ -46,8 +46,19 @@ fn main() {
 
     // ── Detect CPU cores ──────────────────────────────────────────
     let core_ids = core_affinity::get_core_ids().expect("failed to get CPU core IDs");
-    let worker_count = config.worker_count.min(core_ids.len());
-    log::info!("  Available cores: {} (using {})", core_ids.len(), worker_count);
+    if core_ids.len() < 2 {
+        panic!("UDP relay requires at least 2 CPU cores (1 for control plane, >=1 for workers).");
+    }
+
+    let control_core = core_ids[0];
+    let worker_cores = &core_ids[1..];
+    let worker_count = config.worker_count.min(worker_cores.len());
+
+    log::info!(
+        "  Available cores: {} (1 reserved for control, using {} for workers)",
+        core_ids.len(),
+        worker_count
+    );
 
     // ── Create cross-worker ring mesh ─────────────────────────────
     let ring_mesh = Arc::new(ring::RingMesh::new(worker_count));
@@ -65,7 +76,7 @@ fn main() {
     let mut worker_handles = Vec::with_capacity(worker_count);
 
     for i in 0..worker_count {
-        let core_id = core_ids[i];
+        let core_id = worker_cores[i];
         let config = config.clone();
         let ring_mesh = Arc::clone(&ring_mesh);
         let cmd_rx = cmd_rxs[i].take().unwrap();
@@ -96,6 +107,10 @@ fn main() {
     let control_handle = thread::Builder::new()
         .name("control-plane".into())
         .spawn(move || {
+            // Pin control plane and its internally spawned threads to the reserved core.
+            if !core_affinity::set_for_current(control_core) {
+                log::warn!("failed to pin control plane to core {:?}", control_core);
+            }
             control::run_control_plane(&control_config, cmd_txs);
         })
         .expect("failed to spawn control-plane thread");

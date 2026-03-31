@@ -129,6 +129,7 @@ impl SpscRing {
     }
 
     /// Number of entries currently in the ring.
+    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> u64 {
         let head = self.head.load(Ordering::Relaxed);
@@ -136,6 +137,7 @@ impl SpscRing {
         head.wrapping_sub(tail)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0

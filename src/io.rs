@@ -118,13 +118,6 @@ impl RecvState {
 
         (addr, data)
     }
-
-    /// Get the source `SocketAddr` for packet `i`.
-    #[inline]
-    pub fn get_source_addr(&self, i: usize) -> SocketAddr {
-        let storage = unsafe { self.addrs[i].assume_init_ref() };
-        sockaddr_storage_to_socketaddr(storage)
-    }
 }
 
 /// Receive up to `BATCH_SIZE` datagrams in one syscall.
@@ -287,22 +280,22 @@ fn sockaddr_storage_to_compact(storage: &libc::sockaddr_storage) -> CompactAddr 
         let port = u16::from_be(sin.sin_port);
         CompactAddr { ip, port }
     } else {
-        // IPv6 — extract the last 4 octets. For ::ffff:x.x.x.x (mapped IPv4)
-        // this correctly recovers the IPv4 address. For native IPv6 this is
-        // lossy, but the relay is IPv4-only by design.
+        // IPv6 (AF_INET6).
         let sin6: &libc::sockaddr_in6 =
             unsafe { &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6) };
         let octets = sin6.sin6_addr.s6_addr;
         let port = u16::from_be(sin6.sin6_port);
+
+        // Standard IPv4-mapped IPv6 is ::ffff:a.b.c.d (bytes 10 and 11 are 0xFF)
+        // We extract the last 4 octets regardless. For true native IPv6 this
+        // is lossy (aliasing), but since the relay is IPv4-only by design, 
+        // this allows dual-stack connectivity to work where mapped addresses 
+        // are used by the OS.
         CompactAddr {
             ip: [octets[12], octets[13], octets[14], octets[15]],
             port,
         }
     }
-}
-
-fn sockaddr_storage_to_socketaddr(storage: &libc::sockaddr_storage) -> SocketAddr {
-    sockaddr_storage_to_compact(storage).to_socket_addr()
 }
 
 fn socketaddr_to_storage(addr: &SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {

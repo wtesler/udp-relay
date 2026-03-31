@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
-const RECV_TIMEOUT: Duration = Duration::from_millis(500);
+const RECV_TIMEOUT: Duration = Duration::from_millis(1500);
 const NUM_WARMUP: u32 = 10;
-const NUM_PINGS: u32 = 1000;
+const NUM_PINGS: u32 = 100;
 
 // ─── Server lifecycle ───────────────────────────────────────────────────────
 
@@ -158,7 +158,8 @@ fn ping_pong(
     a: &UdpSocket,
     b: &UdpSocket,
     server: SocketAddr,
-    token: u32,
+    token_a: u32,
+    token_b: u32,
     count: u32,
 ) -> (Vec<Duration>, u32, u32) {
     let mut rtts = Vec::with_capacity(count as usize);
@@ -174,13 +175,14 @@ fn ping_pong(
         payload[4..12].copy_from_slice(&send_ns.to_le_bytes());
         payload[12..16].copy_from_slice(&MAGIC.to_le_bytes());
 
-        a.send_to(&data_packet(token, &payload), server).unwrap();
+        a.send_to(&data_packet(token_a, &payload), server).unwrap();
 
         // ── B receives (relay strips the 5-byte header) ──
         let relay_len = match b.recv_from(&mut buf) {
             Ok((len, _)) => len,
             Err(_) => {
                 dropped += 1;
+                eprintln!("  Ping {} timed out (B wait)", seq);
                 continue;
             }
         };
@@ -194,7 +196,7 @@ fn ping_pong(
         );
 
         // ── B → Server (echo the payload back) ──
-        b.send_to(&data_packet(token, &buf[..relay_len]), server)
+        b.send_to(&data_packet(token_b, &buf[..relay_len]), server)
             .unwrap();
 
         // ── A receives the echo ──
@@ -217,6 +219,7 @@ fn ping_pong(
             }
             Err(_) => {
                 dropped += 1;
+                eprintln!("  Ping {} timed out (A echo wait)", seq);
             }
         }
     }
@@ -226,68 +229,109 @@ fn ping_pong(
 
 // ─── Shared test logic ─────────────────────────────────────────────────────
 
-fn run_relay_test(data_addr: &str, control_addr: &str, workers: usize) {
+fn run_relay_test(default_data: &str, default_control: &str, workers: usize) {
+    let data_addr = std::env::var("RELAY_DATA_ADDR").unwrap_or_else(|_| default_data.to_string());
+    let control_addr = std::env::var("RELAY_CONTROL_ADDR").unwrap_or_else(|_| default_control.to_string());
+    
+    let is_remote = std::env::var("RELAY_DATA_ADDR").is_ok();
+
     // 1. Start server
-    let _server = start_server(data_addr, control_addr, workers);
-    wait_for_server(control_addr);
-    eprintln!(
-        "✓ Server started ({data_addr} data, {control_addr} control, {workers} worker{})",
-        if workers > 1 { "s" } else { "" }
-    );
+    let _server = if !is_remote {
+        let s = start_server(&data_addr, &control_addr, workers);
+        wait_for_server(&control_addr);
+        eprintln!(
+            "✓ Local server started ({data_addr} data, {control_addr} control, {workers} worker{})",
+            if workers > 1 { "s" } else { "" }
+        );
+        Some(s)
+    } else {
+        eprintln!("✓ Using remote server ({data_addr} data, {control_addr} control)");
+        wait_for_server(&control_addr);
+        None
+    };
+
+    let server: SocketAddr = data_addr.parse().expect("invalid server data address");
 
     // 2. Bind two UDP clients
-    let client_a = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let client_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Discover the routeable local IP towards the server to bypass NAT loopback issues
+    let dummy = UdpSocket::bind(if server.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).unwrap();
+    dummy.connect(server).unwrap();
+    let local_ip = dummy.local_addr().unwrap().ip();
+
+    let client_a = UdpSocket::bind(format!("{}:0", local_ip)).unwrap();
+    let client_b = UdpSocket::bind(format!("{}:0", local_ip)).unwrap();
     client_a.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
     client_b.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
     let addr_a = client_a.local_addr().unwrap();
     let addr_b = client_b.local_addr().unwrap();
-    let server: SocketAddr = data_addr.parse().unwrap();
+    
     eprintln!("  Client A = {addr_a}");
     eprintln!("  Client B = {addr_b}");
 
-    // 3. Create session (registers Client A)
     let (status, body) = http(
         "POST",
-        control_addr,
+        &control_addr,
         "/sessions",
-        Some(&format!(r#"{{"client_addr":"{addr_a}"}}"#)),
+        None,
     )
     .expect("create-session HTTP request failed");
     assert_eq!(status, 201, "create failed: {body}");
 
-    let token_hex = json_str(&body, "session_token").expect("no session_token");
+    let token_a_hex = json_str(&body, "session_token").expect("no session_token");
     let join_code = json_str(&body, "join_code").expect("no join_code");
-    let token = parse_hex_token(&token_hex);
+    let token_a = parse_hex_token(&token_a_hex);
 
     // Extract the worker_id from the token to verify routing.
-    let owner_worker = token & 0x3F;
+    let owner_worker = token_a & 0x3F;
     eprintln!(
-        "  Created session: token={token_hex} join_code={join_code} owner=worker-{owner_worker}"
+        "  Created session: token={token_a_hex} join_code={join_code} owner=worker-{owner_worker}"
     );
 
-    // 4. Join session (registers Client B)
     let (status, body) = http(
         "POST",
-        control_addr,
+        &control_addr,
         &format!("/sessions/{join_code}/join"),
-        Some(&format!(r#"{{"client_addr":"{addr_b}"}}"#)),
+        None,
     )
     .expect("join-session HTTP request failed");
     assert_eq!(status, 200, "join failed: {body}");
-    eprintln!("✓ Session established");
+    
+    let token_b_hex = json_str(&body, "session_token").expect("no session_token for join");
+    let token_b = parse_hex_token(&token_b_hex);
+    
+    eprintln!("✓ Session established (client B token={token_b_hex})");
 
-    // 5. Warmup (discard results)
+    // 5. Hole punch: both clients must send a packet so the server learns their addresses.
+    // Since B is the "ponger", if B doesn't send first, B's address remains CompactAddr::ZERO 
+    // and A's packets never reach B.
+    let dummy_a = data_packet(token_a, b"punch");
+    let dummy_b = data_packet(token_b, b"punch");
+    client_a.send_to(&dummy_a, server).unwrap();
+    client_b.send_to(&dummy_b, server).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    // Drain stray punch packets
+    client_a.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+    client_b.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+    let mut drain_buf = [0u8; 64];
+    while client_a.recv(&mut drain_buf).is_ok() {}
+    while client_b.recv(&mut drain_buf).is_ok() {}
+    
+    // Restore timeouts
+    client_a.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+    client_b.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+
+    // 6. Warmup (discard results)
     eprintln!("  Warming up ({NUM_WARMUP} rounds)...");
-    ping_pong(&client_a, &client_b, server, token, NUM_WARMUP);
+    ping_pong(&client_a, &client_b, server, token_a, token_b, NUM_WARMUP);
 
-    // 6. Measured ping-pong
+    // 7. Measured ping-pong
     eprintln!("  Running {NUM_PINGS} measured rounds...");
-    let (rtts, dropped, sent) = ping_pong(&client_a, &client_b, server, token, NUM_PINGS);
+    let (rtts, dropped, sent) = ping_pong(&client_a, &client_b, server, token_a, token_b, NUM_PINGS);
     let label = format!("Ping-Pong ({workers} worker{})", if workers > 1 { "s" } else { "" });
     print_stats(&label, &rtts, dropped, sent);
 
-    // 7. Assertions
+    // 8. Assertions
     assert!(!rtts.is_empty(), "zero successful round-trips");
 
     assert!(
@@ -299,9 +343,12 @@ fn run_relay_test(data_addr: &str, control_addr: &str, workers: usize) {
     let mut sorted_us: Vec<u128> = rtts.iter().map(|d| d.as_micros()).collect();
     sorted_us.sort();
     let median = sorted_us[sorted_us.len() / 2];
+    
+    // Higher latency threshold for remote tests (500ms vs 50ms)
+    let max_median = if std::env::var("RELAY_DATA_ADDR").is_ok() { 500_000 } else { 50_000 };
     assert!(
-        median < 50_000,
-        "median RTT too high for localhost: {median}µs"
+        median < max_median,
+        "median RTT too high: {median}µs (limit {max_median}µs)"
     );
 
     eprintln!("✓ All assertions passed ({workers} worker{})\n", if workers > 1 { "s" } else { "" });

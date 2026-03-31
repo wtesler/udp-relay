@@ -29,9 +29,14 @@ impl Default for Config {
             .map(|c| c.len())
             .unwrap_or(1);
 
+        let control_port = std::env::var("PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8080);
+
         Self {
             bind_addr: "0.0.0.0:7878".parse().unwrap(),
-            control_addr: "0.0.0.0:8080".parse().unwrap(),
+            control_addr: format!("0.0.0.0:{}", control_port).parse().unwrap(),
             worker_count: cores,
             batch_size: 64,
             session_timeout_secs: 30,

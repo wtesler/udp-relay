@@ -5,10 +5,9 @@
 
 use std::sync::mpsc;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::config::Config;
-use crate::session::CompactAddr;
 
 // ---------------------------------------------------------------------------
 // Commands sent to workers
@@ -17,13 +16,11 @@ use crate::session::CompactAddr;
 /// A command sent from the control plane to a specific worker.
 pub enum WorkerCommand {
     CreateSession {
-        peer_a_addr: CompactAddr,
         join_code: u32,
         response_tx: mpsc::Sender<Result<u32, String>>,
     },
     JoinSession {
         join_code: u32,
-        peer_b_addr: CompactAddr,
         response_tx: mpsc::Sender<Result<u32, String>>,
     },
     DestroySession {
@@ -40,17 +37,6 @@ struct CreateResponse {
     session_token: String,
     join_code: String,
     worker_id: u8,
-}
-
-#[derive(Deserialize)]
-struct CreateRequest {
-    /// Client's UDP source address (ip:port) so the worker can register it.
-    client_addr: String,
-}
-
-#[derive(Deserialize)]
-struct JoinRequest {
-    client_addr: String,
 }
 
 #[derive(Serialize)]
@@ -87,7 +73,7 @@ pub fn run_control_plane(
     let mut next_worker: usize = 0;
     let join_code_counter = std::sync::atomic::AtomicU32::new(1);
 
-    for mut request in server.incoming_requests() {
+    for request in server.incoming_requests() {
         let path = request.url().to_string();
         let method = request.method().to_string();
 
@@ -113,33 +99,6 @@ pub fn run_control_plane(
 
             // ── Create session ──────────────────────────────────────
             ("POST", "/sessions") => {
-                let mut body = String::new();
-                if request.as_reader().read_to_string(&mut body).is_err() {
-                    respond_error(request, 400, "failed to read body");
-                    continue;
-                }
-
-                let create_req: CreateRequest = match serde_json::from_str(&body) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        respond_error(request, 400, &format!("invalid JSON: {}", e));
-                        continue;
-                    }
-                };
-
-                let client_addr: std::net::SocketAddr = match create_req.client_addr.parse() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        respond_error(
-                            request,
-                            400,
-                            &format!("invalid client_addr: {}", e),
-                        );
-                        continue;
-                    }
-                };
-
-                let compact = CompactAddr::from_socket_addr(client_addr);
                 let join_code = join_code_counter
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -149,7 +108,6 @@ pub fn run_control_plane(
 
                 let (resp_tx, resp_rx) = mpsc::channel();
                 let cmd = WorkerCommand::CreateSession {
-                    peer_a_addr: compact,
                     join_code,
                     response_tx: resp_tx,
                 };
@@ -198,41 +156,12 @@ pub fn run_control_plane(
                     }
                 };
 
-                let mut body = String::new();
-                if request.as_reader().read_to_string(&mut body).is_err() {
-                    respond_error(request, 400, "failed to read body");
-                    continue;
-                }
-
-                let join_req: JoinRequest = match serde_json::from_str(&body) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        respond_error(request, 400, &format!("invalid JSON: {}", e));
-                        continue;
-                    }
-                };
-
-                let client_addr: std::net::SocketAddr = match join_req.client_addr.parse() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        respond_error(
-                            request,
-                            400,
-                            &format!("invalid client_addr: {}", e),
-                        );
-                        continue;
-                    }
-                };
-
-                let compact = CompactAddr::from_socket_addr(client_addr);
-
                 // Broadcast join to all workers (only the one holding the code will act).
                 let (resp_tx, resp_rx) = mpsc::channel();
                 let mut sent = false;
                 for tx in &worker_txs {
                     let cmd = WorkerCommand::JoinSession {
                         join_code,
-                        peer_b_addr: compact,
                         response_tx: resp_tx.clone(),
                     };
                     if tx.send(cmd).is_ok() {

@@ -31,12 +31,18 @@ Start the server using default settings or pass command-line arguments to custom
 ./target/release/udp-relay 0.0.0.0:7878 --control 0.0.0.0:8080 --workers 4
 ```
 
+Alternatively, use the `PORT` environment variable:
+
+```bash
+PORT=8080 ./target/release/udp-relay 0.0.0.0:7878
+```
+
 ### Options
 
 | Flag | Default | Description |
 |-----------|---------|-------------|
 | `[bind_addr]` | `0.0.0.0:7878` | The UDP data-plane socket address to bind to. |
-| `--control` | `0.0.0.0:8080` | The HTTP control-plane address. |
+| `--control` | `0.0.0.0:8080` | The HTTP control-plane address (or set `PORT` env var). |
 | `--workers` | (Auto) | Number of pinned worker threads (defaults to the number of CPU cores). |
 | `--timeout` | `30` | Seconds of inactivity before an active session is reaped. |
 | `--max-sessions` | `65536` | Maximum sessions permitted per worker. |
@@ -52,12 +58,10 @@ Returns the status of the server and the number of active workers.
 
 ### `POST /sessions`
 Creates a new session for a client waiting for a peer.
-- **Request Body:** `{"client_addr": "1.2.3.4:5555"}`
 - **Response `201`:** `{"session_token": "0x...", "join_code": "123", "worker_id": 0}`
 
 ### `POST /sessions/<join_code>/join`
 Allows a peer to join an existing session utilizing a join code.
-- **Request Body:** `{"client_addr": "5.6.7.8:9999"}`
 - **Response `200`:** `{"session_token": "0x..."}`
 
 ### `DELETE /sessions/<token>`
@@ -88,7 +92,22 @@ The 4-byte Token provided by the HTTP API is structurally bit-packed for instant
 
 ### Integration
 
+Local:
+
 `cargo test --test integration -- --nocapture`
+
+Remote:
+
+`RELAY_DATA_ADDR="35.202.111.209:7878" RELAY_CONTROL_ADDR="35.202.111.209:8080" cargo test --test integration -- --nocapture`
+
+### Google Cloud
+
+gcloud auth login --update-adc
+
+gcloud auth application-default login
+
+(Maybe) gcloud config set project tesler-udp-relay
+
 
 ## License
 

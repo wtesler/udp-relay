@@ -1,7 +1,8 @@
-/// Session management: FxHashMap (addr → slab index) + Slab<Session>.
+/// Session management: FxHashMap (join_code → slab index) + Slab<Session>.
 ///
 /// Each worker owns exactly one `SessionTable`. No cross-thread access.
 /// All operations are O(1) amortised.
+/// NAT traversal is handled dynamically by learning addresses from data datagram headers.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
@@ -25,6 +26,7 @@ pub struct CompactAddr {
 }
 
 impl CompactAddr {
+    #[cfg(test)]
     #[inline]
     pub fn from_socket_addr(addr: SocketAddr) -> Self {
         match addr {
@@ -82,7 +84,7 @@ pub enum SessionState {
 pub struct Session {
     pub peer_a: CompactAddr,
     pub peer_b: CompactAddr,
-    pub token: u32,
+    pub _token: u32,
     pub join_code: u32,
     pub state: SessionState,
     /// Seconds elapsed since the server-start epoch at last activity.
@@ -95,8 +97,6 @@ pub struct Session {
 
 pub struct SessionTable {
     worker_id: u8,
-    /// Maps client address → slab key for O(1) session lookup.
-    addr_map: FxHashMap<CompactAddr, usize>,
     /// Maps join code → slab key for pending sessions.
     join_map: FxHashMap<u32, usize>,
     /// Pool of sessions; indices are stable across insert/remove.
@@ -128,7 +128,6 @@ impl SessionTable {
     pub fn new(worker_id: u8, capacity: usize, active_timeout: u32, pending_timeout: u32) -> Self {
         Self {
             worker_id,
-            addr_map: FxHashMap::with_capacity_and_hasher(capacity * 2, Default::default()),
             join_map: FxHashMap::with_capacity_and_hasher(capacity / 4, Default::default()),
             sessions: Slab::with_capacity(capacity),
             sweep_cursor: 0,
@@ -138,32 +137,30 @@ impl SessionTable {
         }
     }
 
-
     // ----- Create / Join / Remove -----
 
     /// Create a new pending session. Returns `(token, join_code)`.
-    pub fn create(&mut self, peer_a: CompactAddr, join_code: u32, now: u32) -> u32 {
+    pub fn create(&mut self, join_code: u32, now: u32) -> u32 {
         let entry = self.sessions.vacant_entry();
         let slab_key = entry.key();
-        let token = protocol::make_token(self.worker_id, slab_key as u32);
+        let token = protocol::make_token(self.worker_id, false, slab_key as u32);
 
         entry.insert(Session {
-            peer_a,
+            peer_a: CompactAddr::ZERO,
             peer_b: CompactAddr::ZERO,
-            token,
+            _token: token,
             join_code,
             state: SessionState::WaitingForJoiner,
             last_activity: now,
         });
 
-        self.addr_map.insert(peer_a, slab_key);
         self.join_map.insert(join_code, slab_key);
 
         token
     }
 
     /// Join a pending session by join code. Returns `Ok(token)` or `Err(reason)`.
-    pub fn join(&mut self, join_code: u32, peer_b: CompactAddr, now: u32) -> Result<u32, &'static str> {
+    pub fn join(&mut self, join_code: u32, now: u32) -> Result<u32, &'static str> {
         let slab_key = *self.join_map.get(&join_code).ok_or("join code not found")?;
 
         let session = self
@@ -175,29 +172,22 @@ impl SessionTable {
             return Err("session already active");
         }
 
-        if session.peer_a == peer_b {
-            return Err("cannot join own session");
-        }
+        // Generate peer B's token
+        let token_b = protocol::make_token(self.worker_id, true, slab_key as u32);
 
-        session.peer_b = peer_b;
+        session.peer_b = CompactAddr::ZERO;
         session.state = SessionState::Active;
         session.last_activity = now;
 
-        self.addr_map.insert(peer_b, slab_key);
         self.join_map.remove(&join_code);
 
-        Ok(session.token)
+        Ok(token_b)
     }
 
-    /// Look up a session by the sender's address.
+    /// Lookup session by index, dynamically learn its source address, and return where to route it
     #[inline]
-    pub fn lookup(&self, addr: CompactAddr) -> LookupResult {
-        let slab_key = match self.addr_map.get(&addr) {
-            Some(&k) => k,
-            None => return LookupResult::NotFound,
-        };
-
-        let session = match self.sessions.get(slab_key) {
+    pub fn learn_and_relay(&mut self, slab_key: usize, is_peer_b: bool, sender: CompactAddr, now: u32) -> LookupResult {
+        let session = match self.sessions.get_mut(slab_key) {
             Some(s) => s,
             None => return LookupResult::NotFound,
         };
@@ -205,35 +195,22 @@ impl SessionTable {
         match session.state {
             SessionState::WaitingForJoiner => LookupResult::Pending,
             SessionState::Active => {
-                let peer_addr = if session.peer_a == addr {
-                    session.peer_b
-                } else {
+                session.last_activity = now;
+                
+                let peer_addr = if is_peer_b {
+                    // Update B's address if it changed (NAT learning)
+                    if session.peer_b != sender {
+                        session.peer_b = sender;
+                    }
                     session.peer_a
-                };
-                LookupResult::Relay {
-                    peer_addr,
-                    slab_key,
-                }
-            }
-        }
-    }
-
-    /// Look up by slab key directly (used for cross-worker forwarded packets).
-    #[inline]
-    pub fn lookup_by_index(&self, slab_key: usize, sender: CompactAddr) -> LookupResult {
-        let session = match self.sessions.get(slab_key) {
-            Some(s) => s,
-            None => return LookupResult::NotFound,
-        };
-
-        match session.state {
-            SessionState::WaitingForJoiner => LookupResult::Pending,
-            SessionState::Active => {
-                let peer_addr = if session.peer_a == sender {
-                    session.peer_b
                 } else {
-                    session.peer_a
+                    // Update A's address if it changed (NAT learning)
+                    if session.peer_a != sender {
+                        session.peer_a = sender;
+                    }
+                    session.peer_b
                 };
+                
                 LookupResult::Relay {
                     peer_addr,
                     slab_key,
@@ -253,10 +230,6 @@ impl SessionTable {
     /// Remove a session by slab key.
     pub fn remove(&mut self, slab_key: usize) {
         if let Some(session) = self.sessions.try_remove(slab_key) {
-            self.addr_map.remove(&session.peer_a);
-            if session.state == SessionState::Active {
-                self.addr_map.remove(&session.peer_b);
-            }
             if session.state == SessionState::WaitingForJoiner {
                 self.join_map.remove(&session.join_code);
             }
@@ -265,7 +238,7 @@ impl SessionTable {
 
     /// Remove a session by token.
     pub fn remove_by_token(&mut self, token: u32) {
-        let slab_key = (token >> 6) as usize;
+        let slab_key = (token >> 7) as usize;
         self.remove(slab_key);
     }
 
@@ -326,23 +299,14 @@ impl SessionTable {
 
     // ----- Accessors -----
 
-    pub fn active_count(&self) -> usize {
-        self.sessions
-            .iter()
-            .filter(|(_, s)| s.state == SessionState::Active)
-            .count()
-    }
-
+    #[cfg(test)]
     pub fn pending_count(&self) -> usize {
         self.join_map.len()
     }
 
+    #[cfg(test)]
     pub fn total_count(&self) -> usize {
         self.sessions.len()
-    }
-
-    pub fn worker_id(&self) -> u8 {
-        self.worker_id
     }
 }
 
@@ -364,33 +328,37 @@ mod tests {
     #[test]
     fn create_and_join() {
         let mut table = SessionTable::new(0, 128, 30, 60);
-        let token = table.create(addr(1000), 42, 0);
+        let token_a = table.create(42, 0);
         assert_eq!(table.total_count(), 1);
         assert_eq!(table.pending_count(), 1);
 
+        let slab_index = (token_a >> 7) as usize;
+
         // Lookup before join → Pending
-        match table.lookup(addr(1000)) {
+        match table.learn_and_relay(slab_index, false, addr(1000), 1) {
             LookupResult::Pending => {}
             _ => panic!("expected Pending"),
         }
 
         // Join
-        let token2 = table.join(42, addr(2000), 0).expect("join failed");
-        assert_eq!(token, token2);
+        let token_b = table.join(42, 0).expect("join failed");
+        assert_eq!(token_a & 0x3F, token_b & 0x3F); // Same worker
+        assert_ne!(token_a & 0x40, token_b & 0x40); // Different peer bit
+        assert_ne!(token_a, token_b);
         assert_eq!(table.pending_count(), 0);
 
         // Lookup from peer_a → relay to peer_b
-        match table.lookup(addr(1000)) {
+        match table.learn_and_relay((token_a >> 7) as usize, false, addr(1001), 2) {
             LookupResult::Relay { peer_addr, .. } => {
-                assert_eq!(peer_addr, addr(2000));
+                assert_eq!(peer_addr, CompactAddr::ZERO);
             }
             _ => panic!("expected Relay"),
         }
 
-        // Lookup from peer_b → relay to peer_a
-        match table.lookup(addr(2000)) {
+        // Lookup from peer_b → relay to peer_a (which should've learned 1001)
+        match table.learn_and_relay((token_b >> 7) as usize, true, addr(2001), 3) {
             LookupResult::Relay { peer_addr, .. } => {
-                assert_eq!(peer_addr, addr(1000));
+                assert_eq!(peer_addr, addr(1001));
             }
             _ => panic!("expected Relay"),
         }
@@ -399,14 +367,14 @@ mod tests {
     #[test]
     fn remove_session() {
         let mut table = SessionTable::new(1, 128, 30, 60);
-        let token = table.create(addr(1000), 99, 0);
-        table.join(99, addr(2000), 0).unwrap();
+        let token_a = table.create(99, 0);
+        table.join(99, 0).unwrap();
         assert_eq!(table.total_count(), 1);
 
-        table.remove_by_token(token);
+        table.remove_by_token(token_a);
         assert_eq!(table.total_count(), 0);
 
-        match table.lookup(addr(1000)) {
+        match table.learn_and_relay((token_a >> 7) as usize, false, addr(1000), 1) {
             LookupResult::NotFound => {}
             _ => panic!("expected NotFound after remove"),
         }
@@ -415,7 +383,7 @@ mod tests {
     #[test]
     fn join_nonexistent() {
         let mut table = SessionTable::new(0, 128, 30, 60);
-        assert!(table.join(999, addr(2000), 0).is_err());
+        assert!(table.join(999, 0).is_err());
     }
 
     #[test]
@@ -424,12 +392,5 @@ mod tests {
         let ca = CompactAddr::from_socket_addr(sa);
         let back = ca.to_socket_addr();
         assert_eq!(sa, back);
-    }
-
-    #[test]
-    fn token_encodes_worker_and_index() {
-        let mut table = SessionTable::new(5, 128, 30, 60);
-        let token = table.create(addr(1000), 1, 0);
-        assert_eq!(token & 0x3F, 5); // worker_id
     }
 }

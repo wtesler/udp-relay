@@ -129,17 +129,23 @@ pub fn run_worker(
                 continue;
             }
 
-            // Lookup session by sender address.
-            match sessions.lookup(addr) {
+            // Dynamically learn the endpoint and get the peer's address.
+            let slab_key = header.session_index() as usize;
+            match sessions.learn_and_relay(slab_key, header.is_peer_b(), addr, now) {
                 LookupResult::Relay { peer_addr, slab_key } => {
-                    // Relay: strip the 5-byte header and forward the payload.
-                    let payload = &data[protocol::HEADER_SIZE..];
-                    if send.queue(peer_addr, payload) {
-                        // Batch is full — flush now.
-                        flush_send(fd, &mut send, &mut metrics);
+                    // Don't forward to 0.0.0.0:0 (invalid argument to sendmmsg)
+                    if peer_addr != crate::session::CompactAddr::ZERO {
+                        // Relay: strip the 5-byte header and forward the payload.
+                        let payload = &data[protocol::HEADER_SIZE..];
+                        if send.queue(peer_addr, payload) {
+                            // Batch is full — flush now.
+                            flush_send(fd, &mut send, &mut metrics);
+                        }
+                        metrics.packets_relayed += 1;
+                    } else {
+                        metrics.packets_dropped += 1;
                     }
                     sessions.touch(slab_key, now);
-                    metrics.packets_relayed += 1;
                 }
                 LookupResult::Pending => {
                     // Session exists but peer hasn't joined yet; drop.
@@ -180,11 +186,10 @@ fn drain_commands(
         match cmd_rx.try_recv() {
             Ok(cmd) => match cmd {
                 WorkerCommand::CreateSession {
-                    peer_a_addr,
                     join_code,
                     response_tx,
                 } => {
-                    let token = sessions.create(peer_a_addr, join_code, now);
+                    let token = sessions.create(join_code, now);
                     metrics.sessions_created += 1;
                     metrics.sessions_pending += 1;
                     let _ = response_tx.send(Ok(token));
@@ -197,9 +202,8 @@ fn drain_commands(
                 }
                 WorkerCommand::JoinSession {
                     join_code,
-                    peer_b_addr,
                     response_tx,
-                } => match sessions.join(join_code, peer_b_addr, now) {
+                } => match sessions.join(join_code, now) {
                     Ok(token) => {
                         metrics.sessions_active += 1;
                         if metrics.sessions_pending > 0 {
@@ -267,16 +271,20 @@ fn drain_rings(
                         }
                     };
 
-                    // Look up session by index directly (faster than by addr).
+                    // Look up session by index directly and learn the source address.
                     let slab_key = header.session_index() as usize;
-                    match sessions.lookup_by_index(slab_key, addr) {
+                    match sessions.learn_and_relay(slab_key, header.is_peer_b(), addr, now) {
                         LookupResult::Relay { peer_addr, slab_key } => {
-                            let payload = &data[protocol::HEADER_SIZE..];
-                            if send.queue(peer_addr, payload) {
-                                flush_send(fd, send, metrics);
+                            if peer_addr != crate::session::CompactAddr::ZERO {
+                                let payload = &data[protocol::HEADER_SIZE..];
+                                if send.queue(peer_addr, payload) {
+                                    flush_send(fd, send, metrics);
+                                }
+                                metrics.packets_relayed += 1;
+                            } else {
+                                metrics.packets_dropped += 1;
                             }
                             sessions.touch(slab_key, now);
-                            metrics.packets_relayed += 1;
                         }
                         _ => {
                             metrics.packets_dropped += 1;

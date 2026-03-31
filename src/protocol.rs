@@ -12,19 +12,22 @@
 ///
 /// ```text
 ///  bits [0..6)   : worker_id   (supports up to 64 cores)
-///  bits [6..32)  : slab_index  (supports ~67M sessions per worker)
+///  bit  [6]      : peer_id     (0 for peer A, 1 for peer B)
+///  bits [7..32)  : slab_index  (supports ~33M sessions per worker)
 /// ```
 
 /// Size of the relay header prepended to every data-plane packet.
 pub const HEADER_SIZE: usize = 5;
 
-/// Maximum UDP payload we will handle (standard Ethernet MTU minus IP+UDP headers, rounded).
-pub const MAX_PAYLOAD: usize = 1200;
-
 /// Number of bits reserved for the worker ID inside a token.
 const WORKER_BITS: u32 = 6;
 /// Bitmask for extracting the worker ID from a token.
 const WORKER_MASK: u32 = (1 << WORKER_BITS) - 1; // 0x3F
+
+/// Bit position for the peer_id flag (1 << 6).
+const PEER_BIT: u32 = 1 << WORKER_BITS;
+/// Shift to extract the slab index (6 bits worker + 1 bit peer_id).
+const SLAB_SHIFT: u32 = WORKER_BITS + 1;
 
 // ---------------------------------------------------------------------------
 // Packet types
@@ -70,10 +73,16 @@ impl PacketHeader {
         (self.token & WORKER_MASK) as u8
     }
 
+    /// Whether this token belongs to the joining peer (Peer B).
+    #[inline]
+    pub fn is_peer_b(&self) -> bool {
+        (self.token & PEER_BIT) != 0
+    }
+
     /// Session slab index encoded in the upper bits of the token.
     #[inline]
     pub fn session_index(&self) -> u32 {
-        self.token >> WORKER_BITS
+        self.token >> SLAB_SHIFT
     }
 }
 
@@ -83,9 +92,10 @@ impl PacketHeader {
 
 /// Build a 32-bit token from a worker ID and a slab index.
 #[inline]
-pub fn make_token(worker_id: u8, slab_index: u32) -> u32 {
+pub fn make_token(worker_id: u8, is_peer_b: bool, slab_index: u32) -> u32 {
     debug_assert!((worker_id as u32) <= WORKER_MASK, "worker_id too large");
-    (slab_index << WORKER_BITS) | (worker_id as u32)
+    let peer_bit = if is_peer_b { PEER_BIT } else { 0 };
+    (slab_index << SLAB_SHIFT) | peer_bit | (worker_id as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -110,6 +120,7 @@ pub fn decode(data: &[u8]) -> Option<PacketHeader> {
 /// # Panics
 ///
 /// Panics (debug) if `buf.len() < HEADER_SIZE`.
+#[cfg(test)]
 #[inline]
 pub fn encode(buf: &mut [u8], header: &PacketHeader) {
     debug_assert!(buf.len() >= HEADER_SIZE);
@@ -133,7 +144,7 @@ mod tests {
     fn round_trip_header() {
         let hdr = PacketHeader {
             packet_type: PacketType::Data,
-            token: make_token(7, 12345),
+            token: make_token(7, true, 12345),
         };
 
         let mut buf = [0u8; HEADER_SIZE];
@@ -142,14 +153,21 @@ mod tests {
         let decoded = decode(&buf).expect("decode failed");
         assert_eq!(decoded.packet_type, PacketType::Data);
         assert_eq!(decoded.worker_id(), 7);
+        assert_eq!(decoded.is_peer_b(), true);
         assert_eq!(decoded.session_index(), 12345);
     }
 
     #[test]
     fn token_encoding() {
-        let token = make_token(63, 0x03FF_FFFF);
-        assert_eq!(token & WORKER_MASK, 63);
-        assert_eq!(token >> WORKER_BITS, 0x03FF_FFFF);
+        let token_a = make_token(63, false, 0x01FF_FFFF);
+        assert_eq!(token_a & WORKER_MASK, 63);
+        assert_eq!((token_a & PEER_BIT) != 0, false);
+        assert_eq!(token_a >> SLAB_SHIFT, 0x01FF_FFFF);
+
+        let token_b = make_token(0, true, 5);
+        assert_eq!(token_b & WORKER_MASK, 0);
+        assert_eq!((token_b & PEER_BIT) != 0, true);
+        assert_eq!(token_b >> SLAB_SHIFT, 5);
     }
 
     #[test]

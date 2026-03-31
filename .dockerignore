@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Tests
+/tests
+
+# Version control and tooling metadata
+/.git
+/.github
+/.idea
+
+# Local environment files
+.env
+.env.*
+
+# Deploy Scripts
+deploy.sh
+deployImage.sh
+deployService.sh
+
+# Other unnecessary files
+Dockerfile
+.gitignore
+README.md
+implementation_plan.md

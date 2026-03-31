@@ -1,76 +1,86 @@
 # UDP Relay Server
 
-A high-performance, lock-free, thread-per-core UDP relay server written in Rust. 
+A high-performance, lock-free, thread-per-core UDP relay server written in Rust, optimized for extremely low-latency packet forwarding between peers.
 
-The server is designed for extremely low-latency UDP packet forwarding between peers. It employs a modern thread-per-core architecture, avoiding lock contention on the data path, and utilizes batched kernel I/O for maximum throughput.
+The server is designed for modern hardware, utilizing a thread-per-core architecture to eliminate lock contention on the data path and leveraging batched Linux kernel I/O for maximum throughput.
 
 ## Features & Architecture
 
-- **Thread-per-core Architecture:** One OS thread is spawned per CPU core and pinned permanently using `core_affinity`.
-- **SO_REUSEPORT Socket Binding:** Each local worker thread binds its own socket to the same address, letting the kernel balance incoming hardware queues across CPU cores.
-- **Lock-free Internal Routing:** Sessions are owned by individual workers. Packets arriving on a worker for a session it doesn't own are seamlessly forwarded to the correct core using an internal wait-free/lock-free SPSC (Single Producer, Single Consumer) ring buffer mesh.
-- **Batched I/O via `recvmmsg` / `sendmmsg`:** Minimizes syscall overhead by fetching and sending batches of packets simultaneously. 
-- **Decoupled Control Plane:** An HTTP server runs on a dedicated, separate thread to handle session lifecycle management (create, join, disconnect) without pausing the data plane.
+- **Thread-per-core Design:** One OS thread is spawned per CPU core and pinned permanently using `core_affinity`, ensuring zero thread-preemption latency.
+- **Data Plane Parallelism:** Each worker thread owns a dedicated `SO_REUSEPORT` socket, allowing the kernel to load-balance incoming hardware queues across all available cores.
+- **Lock-free Routing Mesh:** Sessions are strictly owned by specific workers. Packets arriving on a worker for a session it doesn't own are forwarded via an internal, wait-free SPSC (Single Producer, Single Consumer) ring buffer mesh, maintaining a zero-lock architecture.
+- **Batched Kernel I/O:** Minimizes syscall overhead by using `recvmmsg` and `sendmmsg` to fetch and send up to 64 packets in a single operation.
+- **Decoupled Control Plane:** An HTTP server runs on a dedicated, pinned core to handle session lifecycle management (create, join, disconnect) without impacting data-plane performance.
 
 ## Build Requirements
 
-- Rust (edition 2021)
-- Linux (Requires `recvmmsg`, `sendmmsg` socket APIs)
+- **Rust:** (Edition 2021, Nightly recommended for SIMD optimizations)
+- **Linux:** Specifically requires `recvmmsg` and `sendmmsg` socket APIs.
 
-To build for optimal release mode (enables LTO and native CPU targeting):
+### Local Build
+For optimal performance, build with LTO and native CPU targeting:
 
 ```bash
-cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-## Running the Server
-
-Start the server using default settings or pass command-line arguments to customize.
+### Docker Build
+The project includes a multi-stage `Dockerfile` optimized for high-performance deployments:
 
 ```bash
+docker build -t udp-relay .
+```
+> [!TIP]
+> The default Docker build targets `x86-64-v4` for maximum performance on modern cloud instances (e.g., GCP C3 machines).
+
+## Configuration
+
+The server can be configured via command-line arguments or environment variables.
+
+```bash
+# Example: Start with 4 workers and a specific control port
 ./target/release/udp-relay 0.0.0.0:7878 --control 0.0.0.0:8080 --workers 4
-```
-
-Alternatively, use the `PORT` environment variable:
-
-```bash
-PORT=8080 ./target/release/udp-relay 0.0.0.0:7878
 ```
 
 ### Options
 
-| Flag | Default | Description |
-|-----------|---------|-------------|
-| `[bind_addr]` | `0.0.0.0:7878` | The UDP data-plane socket address to bind to. |
-| `--control` | `0.0.0.0:8080` | The HTTP control-plane address (or set `PORT` env var). |
-| `--workers` | (Auto) | Number of pinned worker threads (defaults to the number of CPU cores). |
-| `--timeout` | `30` | Seconds of inactivity before an active session is reaped. |
-| `--max-sessions` | `65536` | Maximum sessions permitted per worker. |
-| `--recv-buf` | `8388608` | UDP socket receive buffer size (SO_RCVBUF) in bytes. |
-| `--send-buf` | `8388608` | UDP socket send buffer size (SO_SNDBUF) in bytes. |
+| Flag | Env Var | Default | Description |
+|-----------|---------|---------|-------------|
+| `[bind_addr]` | - | `0.0.0.0:7878` | UDP data-plane socket address. |
+| `--control` | `PORT` | `0.0.0.0:8080`| HTTP control-plane address. |
+| `--workers` | - | (Auto) | Number of worker threads (default: CPU cores - 1). |
+| `--timeout` | - | `30` | Seconds of inactivity before an active session is reaped. |
+| `--max-sessions`| - | `65536` | Maximum sessions permitted per worker. |
+| `--recv-buf` | - | `8MiB` | UDP socket receive buffer size (`SO_RCVBUF`). |
+| `--send-buf` | - | `8MiB` | UDP socket send buffer size (`SO_SNDBUF`). |
 
 ## Control-Plane API
 
-The control plane offers a lightweight HTTP/JSON API to manage peer sessions.
+Management of peer sessions is handled via a lightweight HTTP/JSON API.
 
 ### `GET /health`
-Returns the status of the server and the number of active workers.
+Returns the status of the server and worker count.
+```json
+{ "status": "ok", "workers": 4 }
+```
 
 ### `POST /sessions`
-Creates a new session for a client waiting for a peer.
-- **Response `201`:** `{"session_token": "0x...", "join_code": "123", "worker_id": 0}`
+Creates a new session and returns a join code for the peer.
+- **Status:** `201 Created`
+- **Response:** `{ "session_token": "0x...", "join_code": "123", "worker_id": 0 }`
 
 ### `POST /sessions/<join_code>/join`
-Allows a peer to join an existing session utilizing a join code.
-- **Response `200`:** `{"session_token": "0x..."}`
+Allows a peer to join an existing session.
+- **Status:** `200 OK`
+- **Response:** `{ "session_token": "0x..." }`
 
 ### `DELETE /sessions/<token>`
-Destroys the session securely via its session token.
-- **Response `204`:** Empty response.
+Destroys a session.
+- **Status:** `204 No Content`
 
 ## Data-Plane Protocol
 
-Every UDP packet sent between the client and the server needs a **5-byte header** to route packets effectively to the right sessions:
+Communication occurs over UDP. Every packet must include a **5-byte header** for routing.
 
 ```text
  Byte 0       : PacketType (1 byte)
@@ -79,36 +89,44 @@ Every UDP packet sent between the client and the server needs a **5-byte header*
 ```
 
 ### Packet Types
+- `0x01` : **Data** — Relays payload to the peer.
+- `0x02` : **Heartbeat** — Keeps the session alive (payload is optional).
+- `0x03` : **Disconnect** — Gracefully drops the session.
 
-- `0x01` : **Data** — Normal payload relay.
-- `0x02` : **Heartbeat** — Keeps the session alive (payload is ignored/optional).
-- `0x03` : **Disconnect** — Gracefully signals session drop.
+### Session Token Bit-Packing
+The 4-byte token is bit-packed for O(1) routing:
+- `bits [0..6)` : **Worker ID** (routes packet to correctly pinned thread).
+- `bits [6..32)`: **Slab Index** (instant session lookup within worker).
 
-### Session Token
+## Deployment
 
-The 4-byte Token provided by the HTTP API is structurally bit-packed for instant routing inside the server:
-- `bits [0..6)` : **Worker ID** (routes directly to up to 64 cores).
-- `bits [6..32)`: **Slab Index** (instant arrays lookups per worker).
+### Google Cloud (GCP)
+The project includes automated scripts for deploying to GCP:
 
-### Integration
+1. **Deploy Image:** Builds and pushes the Docker image to GCR.
+   ```bash
+   ./deployImage.sh
+   ```
+2. **Deploy Service:** Provisions firewall rules and updates/creates a VM instance.
+   ```bash
+   ./deployService.sh
+   ```
 
-Local:
+## Testing
 
-`cargo test --test integration -- --nocapture`
+### Integration Tests
+Tests include a localized environment and support for remote validation.
 
-Remote:
+**Local:**
+```bash
+cargo test --test integration -- --nocapture
+```
 
-`RELAY_DATA_ADDR="35.202.111.209:7878" RELAY_CONTROL_ADDR="35.202.111.209:8080" cargo test --test integration -- --nocapture`
-
-### Google Cloud
-
-gcloud auth login --update-adc
-
-gcloud auth application-default login
-
-(Maybe) gcloud config set project tesler-udp-relay
-
+**Remote:**
+```bash
+RELAY_DATA_ADDR="[IP]:7878" RELAY_CONTROL_ADDR="[IP]:8080" cargo test --test integration -- --nocapture
+```
 
 ## License
 
-This project is licensed under standard open-source constraints (e.g. MIT/Apache).
+This project is licensed under the MIT License.

@@ -1,130 +1,175 @@
 # UDP Relay Server
 
-A high-performance, lock-free, thread-per-core UDP relay server written in Rust, optimized for extremely low-latency packet forwarding between peers.
+A high-performance, lock-free, thread-per-core UDP relay server written in Rust, engineered for ultra-low-latency peer-to-peer packet forwarding with dynamic NAT traversal.
 
-The server is designed for modern hardware, utilizing a thread-per-core architecture to eliminate lock contention on the data path and leveraging batched Linux kernel I/O for maximum throughput.
+## Architecture & Key Features
 
-## Features & Architecture
-
-- **Thread-per-core Design:** One OS thread is spawned per CPU core and pinned permanently using `core_affinity`, ensuring zero thread-preemption latency.
-- **Data Plane Parallelism:** Each worker thread owns a dedicated `SO_REUSEPORT` socket, allowing the kernel to load-balance incoming hardware queues across all available cores.
-- **Lock-free Routing Mesh:** Sessions are strictly owned by specific workers. Packets arriving on a worker for a session it doesn't own are forwarded via an internal, wait-free SPSC (Single Producer, Single Consumer) ring buffer mesh, maintaining a zero-lock architecture.
-- **Batched Kernel I/O:** Minimizes syscall overhead by using `recvmmsg` and `sendmmsg` to fetch and send up to 64 packets in a single operation.
-- **Decoupled Control Plane:** An HTTP server runs on a dedicated, pinned core to handle session lifecycle management (create, join, disconnect) without impacting data-plane performance.
+- **Thread-per-Core Data Plane:** Spawns dedicated OS worker threads optionally pinned via `core_affinity` (reserving core 0 for the control plane when `>= 2` cores are available, with automatic fallback on single-core hosts).
+- **Kernel cBPF Packet Steering (`SO_ATTACH_REUSEPORT_CBPF`):** Attaches a 7-instruction classic BPF filter to the `SO_REUSEPORT` socket group so the Linux kernel reads `worker_id = token & 0x3F` from byte 1 of each UDP payload and delivers every datagram directly to its owning worker — achieving **0% cross-worker ring hops** and **0 bytes of ring memory** at any core count (up to 64 workers, IPv4 & IPv6).
+- **Lock-Free SPSC Fallback Mesh:** If kernel cBPF steering is unavailable or disabled (`--no-bpf-steering`), automatically falls back to an off-diagonal mesh of wait-free, cache-padded SPSC ring buffers (`N * (N - 1)` rings) with cached producer/consumer cursors and auto-scaled bounded memory.
+- **Zero-Copy Batched Linux Kernel I/O:** Uses heap-pinned `recvmmsg` / `sendmmsg` state with **zero-copy local forwarding** (`sendmmsg` `iovec` pointers reference `recvmmsg` buffers directly without a user-space payload `memcpy`), `MSG_TRUNC` detection, and resilient per-packet error recovery on `sendmmsg`.
+- **Adaptive Idle Strategy:** Busy-spins during active bursts for minimum latency, then parks cleanly in `poll([sock_fd, eventfd])` with ~0% idle CPU usage and instantaneous `eventfd` wakeup for UDP packets, control commands, cross-worker ring traffic, and shutdown signals. Pure `--busy-poll` mode is also available for dedicated bare-metal deployments.
+- **Anti-ABA Generation-Tagged Tokens:** Session tokens embed an 8-bit generation tag verified on every packet (`Data`, `Heartbeat`, `Disconnect`) and `DELETE` call, preventing stale packets or reused slab indices from hijacking new sessions.
+- **O(1) Control Plane & Observability:** Decoupled HTTP/JSON API with unpredictable 64-bit worker-routed join codes (zero broadcast), optional Bearer API key authentication, JSON and Prometheus metrics (`/metrics`, `/metrics/prometheus`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## Build Requirements
 
-- **Rust:** (Edition 2021, Nightly recommended for SIMD optimizations)
-- **Linux:** Specifically requires `recvmmsg` and `sendmmsg` socket APIs.
+- **Rust:** Stable Rust (Edition 2021)
+- **OS:** Linux (`recvmmsg`, `sendmmsg`, `SO_REUSEPORT`, `eventfd`)
 
 ### Local Build
-For optimal performance, build with LTO and native CPU targeting:
+
+For optimal performance on the host CPU:
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
 ### Docker Build
-The project includes a multi-stage `Dockerfile` optimized for high-performance deployments:
 
 ```bash
 docker build -t udp-relay .
 ```
+
 > [!TIP]
-> The default Docker build targets `x86-64-v4` for maximum performance on modern cloud instances (e.g., GCP C3 machines).
+> The default Docker build targets `x86-64-v4` (ideal for GCP C3 / modern cloud CPUs). Override for older hardware with `--build-arg TARGET_CPU=x86-64-v3` or `--build-arg TARGET_CPU=generic`.
 
 ## Configuration
 
-The server can be configured via command-line arguments or environment variables.
+All options can be configured via CLI flags or environment variables (CLI flags override environment variables; `--flag value` and `--flag=value` are both supported).
 
 ```bash
-# Example: Start with 4 workers and a specific control port
 ./target/release/udp-relay 0.0.0.0:7878 --control 0.0.0.0:8080 --workers 4
 ```
 
-### Options
-
 | Flag | Env Var | Default | Description |
-|-----------|---------|---------|-------------|
-| `[bind_addr]` | - | `0.0.0.0:7878` | UDP data-plane socket address. |
-| `--control` | `PORT` | `0.0.0.0:8080`| HTTP control-plane address. |
-| `--workers` | - | (Auto) | Number of worker threads (default: CPU cores - 1). |
-| `--timeout` | - | `30` | Seconds of inactivity before an active session is reaped. |
-| `--max-sessions`| - | `65536` | Maximum sessions permitted per worker. |
-| `--recv-buf` | - | `8MiB` | UDP socket receive buffer size (`SO_RCVBUF`). |
-| `--send-buf` | - | `8MiB` | UDP socket send buffer size (`SO_SNDBUF`). |
+|------|---------|---------|-------------|
+| `[bind_addr]` / `--bind` | `RELAY_BIND_ADDR` | `0.0.0.0:7878` | UDP data-plane socket address (IPv4 or IPv6, e.g. `[::]:7878`). |
+| `--control` | `RELAY_CONTROL_ADDR` / `PORT` | `0.0.0.0:8080` | HTTP control-plane listen address. |
+| `--workers` | `RELAY_WORKERS` | `max(1, cores - 1)` | Number of data-plane workers (`1..=64`). |
+| `--batch-size` | `RELAY_BATCH_SIZE` | `64` | Max datagrams per `recvmmsg` / `sendmmsg` call (`1..=1024`). |
+| `--timeout` | `RELAY_TIMEOUT` | `30` | Active session inactivity timeout in seconds. |
+| `--pending-timeout` | `RELAY_PENDING_TIMEOUT` | `60` | Pending (unjoined) session timeout in seconds. |
+| `--max-sessions` | `RELAY_MAX_SESSIONS` | `65536` | Hard cap on concurrent sessions per worker (`1..=131072`). |
+| `--recv-buf` | `RELAY_RECV_BUF` | `8MiB` | Requested `SO_RCVBUF` size (supports `K`/`M`/`G`/`KiB`/`MiB`/`GiB`). |
+| `--send-buf` | `RELAY_SEND_BUF` | `8MiB` | Requested `SO_SNDBUF` size (supports `K`/`M`/`G`/`KiB`/`MiB`/`GiB`). |
+| `--idle-spin-us` | `RELAY_IDLE_SPIN_US` | `100` | Microseconds to busy-spin while idle before parking in `poll()`. |
+| `--busy-poll` | `RELAY_BUSY_POLL` | `false` | Continuously busy-spin workers (and best-effort `SO_BUSY_POLL`) for lowest tail latency. |
+| `--no-pin` | `RELAY_PIN_CORES` | pinned (`true`) | Disable CPU core affinity pinning. |
+| `--no-bpf-steering` | `RELAY_BPF_STEERING` | enabled (`true`) | Disable kernel `SO_ATTACH_REUSEPORT_CBPF` steering and route via SPSC rings. |
+| `--ring-capacity` | `RELAY_RING_CAPACITY` | *(auto)* | Power-of-two slot capacity per SPSC fallback ring (when BPF steering is off). |
+| `--api-key` | `RELAY_API_KEY` | *(disabled)* | Require `Authorization: Bearer <key>` on `/sessions*` and `/metrics*`. |
 
-## Control-Plane API
+### Linux Kernel Tuning (Production)
 
-Management of peer sessions is handled via a lightweight HTTP/JSON API.
+To prevent the kernel from clamping socket buffers (the server logs a warning on startup if clamped):
 
-### `GET /health`
-Returns the status of the server and worker count.
-```json
-{ "status": "ok", "workers": 4 }
+```bash
+sudo sysctl -w net.core.rmem_max=16777216
+sudo sysctl -w net.core.wmem_max=16777216
 ```
 
+## Control-Plane HTTP API
+
+When `--api-key` / `RELAY_API_KEY` is configured, all endpoints except `GET /health` require `Authorization: Bearer <key>` (returns `401 Unauthorized` otherwise).
+
+### `GET /health`
+Always unauthenticated for load-balancer health probes.
+- **Status:** `200 OK`
+- **Response:**
+  ```json
+  { "status": "ok", "workers": 4, "uptime_secs": 120, "version": "0.1.0", "bpf_steering": true }
+  ```
+
 ### `POST /sessions`
-Creates a new session and returns a join code for the peer.
-- **Status:** `201 Created`
-- **Response:** `{ "session_token": "0x...", "join_code": "123", "worker_id": 0 }`
+Creates a new pending session and returns Peer A's session token and a random 64-bit hex join code.
+- **Status:** `201 Created` (or `503 Service Unavailable` if all workers are at `--max-sessions`)
+- **Response:**
+  ```json
+  { "session_token": "0x5a000000", "join_code": "8f3c91a4b2e07100", "worker_id": 0 }
+  ```
 
 ### `POST /sessions/<join_code>/join`
-Allows a peer to join an existing session.
-- **Status:** `200 OK`
-- **Response:** `{ "session_token": "0x..." }`
+Joins a pending session and returns Peer B's session token. Routed in O(1) to the owning worker via the join code.
+- **Status:** `200 OK` (`400 Bad Request` for malformed code, `404 Not Found` if unknown/expired/already joined)
+- **Response:**
+  ```json
+  { "session_token": "0x5a000040" }
+  ```
 
 ### `DELETE /sessions/<token>`
-Destroys a session.
-- **Status:** `204 No Content`
+Immediately destroys a session on its owning worker (validating worker ID and generation tag).
+- **Status:** `204 No Content` (empty body), `400 Bad Request`, or `404 Not Found`
+
+### `GET /metrics` & `GET /metrics/prometheus`
+Queries live, exact per-worker and aggregated counters with zero data-path atomic overhead.
+- `GET /metrics` returns JSON (`AggregateMetrics` with per-worker breakdown).
+- `GET /metrics/prometheus` or `GET /metrics?format=prometheus` returns Prometheus text exposition format (`0.0.4`).
 
 ## Data-Plane Protocol
 
-Communication occurs over UDP. Every packet must include a **5-byte header** for routing.
+Every UDP packet sent to the relay must begin with a **5-byte header** (maximum total datagram size: **2048 bytes**; larger datagrams are dropped on `MSG_TRUNC`):
 
 ```text
  Byte 0       : PacketType (1 byte)
  Bytes 1..5   : Session Token (4 bytes, little-endian u32)
- Bytes 5..    : Payload
+ Bytes 5..    : Payload (stripped header is NOT included when relayed to peer)
 ```
 
 ### Packet Types
-- `0x01` : **Data** — Relays payload to the peer.
-- `0x02` : **Heartbeat** — Keeps the session alive (payload is optional).
-- `0x03` : **Disconnect** — Gracefully drops the session.
 
-### Session Token Bit-Packing
-The 4-byte token is bit-packed for O(1) routing:
-- `bits [0..6)` : **Worker ID** (routes packet to correctly pinned thread).
-- `bits [6..32)`: **Slab Index** (instant session lookup within worker).
+| Byte | Type | Behavior |
+|------|------|----------|
+| `0x01` | **Data** | Learns/updates sender's NAT endpoint, refreshes timeout, strips the 5-byte header, and forwards payload to the peer. |
+| `0x02` | **Heartbeat** | Learns/updates sender's NAT endpoint (including Peer A while pending) and refreshes timeout without forwarding anything to the peer. |
+| `0x03` | **Disconnect** | Routed to the owning worker, validates generation tag, and immediately closes the session. |
 
-## Deployment
+### 32-bit Session Token Layout
 
-### Google Cloud (GCP)
-The project includes automated scripts for deploying to GCP:
+```text
+ bits [0..6)   : worker_id   (6 bits  — up to 64 workers)
+ bit  [6]      : peer_id     (1 bit   — 0 = Peer A, 1 = Peer B)
+ bits [7..24)  : slab_index  (17 bits — up to 131,072 sessions/worker)
+ bits [24..32) : generation  (8 bits  — anti-ABA generation tag)
+```
 
-1. **Deploy Image:** Builds and pushes the Docker image to GCR.
-   ```bash
-   ./deployImage.sh
-   ```
-2. **Deploy Service:** Provisions firewall rules and updates/creates a VM instance.
-   ```bash
-   ./deployService.sh
-   ```
+### NAT Traversal & Rebinding
+
+Peers do not register IP/port pairs on the control plane. Sending a `Heartbeat` (`0x02`) or `Data` (`0x01`) packet teaches the relay each peer's observed source address. If a client's NAT mapping changes mid-session, the next packet automatically updates the endpoint.
+
+## Deployment (GCP)
+
+1. **Build & Push Image:** `./deployImage.sh`
+2. **Provision Firewall & Update VM:** `./deployService.sh`
+3. **Or run both:** `./deploy.sh`
 
 ## Testing
 
-### Integration Tests
-Tests include a localized environment and support for remote validation.
+### Unit & Integration Tests
 
-**Local:**
 ```bash
-cargo test --test integration -- --nocapture
+cargo test
 ```
 
-**Remote:**
+### Performance & Latency Benchmarks
+
+Run the dedicated performance suite in release mode to print RTT percentiles (min, avg, p50, p95, p99, max, jitter), burst throughput (packets/sec & MiB/sec), and server-side batching/ring-forwarding stats:
+
 ```bash
-RELAY_DATA_ADDR="[IP]:7878" RELAY_CONTROL_ADDR="[IP]:8080" cargo test --test integration -- --nocapture
+cargo test --release --test performance -- --nocapture
+```
+
+Customize sample sizes with `PERF_PINGS` and `PERF_BURST`:
+
+```bash
+PERF_PINGS=2000 PERF_BURST=20000 cargo test --release --test performance -- --nocapture
+```
+
+### Validate Against a Remote Deployment
+
+```bash
+RELAY_DATA_ADDR="[IP]:7878" RELAY_CONTROL_ADDR="[IP]:8080" \
+  cargo test --release --test performance perf_ping_pong_multi_worker -- --nocapture
 ```
 
 ## License

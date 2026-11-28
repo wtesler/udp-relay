@@ -1,54 +1,56 @@
-/// Core worker loop: recv → route → send.
-///
-/// Each worker runs on a dedicated OS thread pinned to a CPU core.
-/// It owns its own session table, socket, and I/O buffers.
-/// Cross-worker packets arrive via the SPSC ring mesh.
+//! Core data-plane worker loop: recv -> route -> send.
+//!
+//! Each worker runs on a dedicated OS thread (optionally pinned to a CPU core),
+//! owning its own `SO_REUSEPORT` UDP socket, [`SessionTable`], and heap-pinned
+//! [`RecvState`]/[`SendState`] buffers. Cross-worker packets arrive via
+//! wait-free SPSC rings and wake parked workers via `eventfd`.
 
-use std::sync::Arc;
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use crate::config::Config;
 use crate::control::WorkerCommand;
-use crate::io::{self, RecvState, SendState};
+use crate::io::{self, RecvState, SendState, WorkerWakeup};
 use crate::metrics::WorkerMetrics;
-use crate::protocol::{self, PacketType};
-use crate::ring::RingMesh;
-use crate::session::{LookupResult, SessionTable};
+use crate::protocol::{self, PacketHeader, PacketType};
+use crate::ring::WorkerRings;
+use crate::session::{LookupResult, PeerAddr, SessionTable};
 use crate::timer::CoarseClock;
 
-/// Maximum commands to drain from the control channel per loop iteration.
-const MAX_COMMANDS_PER_ITER: usize = 16;
+/// Maximum control-plane commands drained per worker loop iteration.
+const MAX_COMMANDS_PER_ITER: usize = 32;
 
-/// Maximum ring-buffer entries to drain per loop iteration.
-const MAX_RING_DRAIN: usize = 128;
+/// Maximum packets drained per incoming SPSC ring per loop iteration.
+const MAX_RING_DRAIN_PER_SRC: usize = 128;
 
-/// Run a worker on the current thread. This function never returns.
+/// Maximum poll timeout (ms) while parked so timeout sweeps still run promptly.
+const IDLE_POLL_TIMEOUT_MS: i32 = 250;
+
+/// Run a data-plane worker loop on the current thread until `shutdown` is set.
+///
+/// Returns the worker's final [`WorkerMetrics`] snapshot upon clean exit.
+#[allow(clippy::too_many_arguments)]
 pub fn run_worker(
     worker_id: u8,
-    core_id: usize,
+    pinned_core: Option<usize>,
+    socket: OwnedFd,
     config: &Config,
-    ring_mesh: &Arc<RingMesh>,
-    cmd_rx: &std::sync::mpsc::Receiver<WorkerCommand>,
-) {
-    log::info!("[worker-{}] starting on core {}", worker_id, core_id);
+    mut rings: WorkerRings,
+    wakeups: &[Arc<WorkerWakeup>],
+    cmd_rx: &mpsc::Receiver<WorkerCommand>,
+    shutdown: &Arc<AtomicBool>,
+) -> WorkerMetrics {
+    let fd = socket.as_raw_fd();
+    match pinned_core {
+        Some(core) => log::info!("[worker-{}] started on core {} (fd={})", worker_id, core, fd),
+        None => log::info!("[worker-{}] started unpinned (fd={})", worker_id, fd),
+    }
 
-    // Create our SO_REUSEPORT socket (same addr as every other worker).
-    let fd = io::create_socket(config.bind_addr, config.recv_buf_size, config.send_buf_size)
-        .expect("failed to create socket");
+    let mut recv = RecvState::new(config.batch_size);
+    let mut send = SendState::new(config.batch_size);
 
-    log::info!(
-        "[worker-{}] bound to {} (fd={})",
-        worker_id,
-        config.bind_addr,
-        fd
-    );
-
-    // Pre-allocate all I/O state, then wire up internal pointers.
-    let mut recv = RecvState::new();
-    let mut send = SendState::new();
-    recv.init(); // must be called after final move
-    send.init();
-
-    // Session table — fully owned by this worker.
     let mut sessions = SessionTable::new(
         worker_id,
         config.max_sessions_per_worker,
@@ -56,117 +58,247 @@ pub fn run_worker(
         config.pending_timeout_secs,
     );
 
-    let mut metrics = WorkerMetrics::new();
-    let worker_count = ring_mesh.worker_count();
+    let mut metrics = WorkerMetrics::new(worker_id);
+    let worker_count = rings.worker_count();
+    let my_wakeup = &wakeups[worker_id as usize];
+
     let mut clock = CoarseClock::new();
+    let mut last_work_us: u64 = 0;
+    let mut last_sweep_ms: u64 = 0;
+    let sweep_batch_slots = (config.max_sessions_per_worker / 10).clamp(64, 4096);
 
-    loop {
+    while !shutdown.load(Ordering::Relaxed) {
         clock.tick();
-        let now = clock.now_secs();
+        let now_ms = clock.now_millis();
+        let mut did_work = false;
 
-        // ── 1. Drain control-plane commands ──────────────────────────
-        drain_commands(worker_id, cmd_rx, &mut sessions, &mut metrics, now);
+        // ── 1. Drain control-plane commands ──────────────────────────────
+        if drain_commands(worker_id, cmd_rx, &mut sessions, &mut metrics, now_ms) > 0 {
+            did_work = true;
+        }
 
-        // ── 2. Drain incoming forwarded packets from other workers ──
-        drain_rings(
-            worker_id,
-            fd,
-            ring_mesh,
-            &mut send,
-            &mut sessions,
-            &mut metrics,
-            now,
-        );
+        // ── 2. Drain incoming cross-worker SPSC rings (if allocated) ─────
+        if rings.has_rings()
+            && drain_rings(
+                fd,
+                &mut rings,
+                send.as_mut(),
+                &mut sessions,
+                &mut metrics,
+                now_ms,
+            ) > 0
+        {
+            did_work = true;
+            // Flush ring-copied sends before zero-copy local recv batch.
+            if send.pending() > 0 {
+                flush_send(fd, send.as_mut(), &mut metrics);
+            }
+        }
 
-        // ── 3. Receive batch from kernel ─────────────────────────────
-        let count = match io::recv_batch(fd, &mut recv) {
+        // ── 3. Receive batch from kernel ─────────────────────────────────
+        let count = match io::recv_batch(fd, recv.as_mut()) {
             Ok(n) => n,
             Err(e) => {
                 log::error!("[worker-{}] recvmmsg error: {}", worker_id, e);
-                continue;
+                0
             }
         };
 
         if count > 0 {
+            did_work = true;
             metrics.recv_syscalls += 1;
             metrics.packets_received += count as u64;
-        }
 
-        // ── 4. Process each received datagram ────────────────────────
-        for i in 0..count {
-            let (addr, data) = recv.get_packet(i);
+            // Bitmask of destination workers we forwarded packets to in this batch.
+            let mut forwarded_mask: u64 = 0;
 
-            // Parse header.
-            let header = match protocol::decode(data) {
-                Some(h) => h,
-                None => {
+            // ── 4. Process each received datagram (zero-copy local send) ─
+            for i in 0..count {
+                let pkt = recv.get_packet(i);
+
+                if pkt.truncated {
+                    metrics.packets_truncated += 1;
                     metrics.packets_dropped += 1;
                     continue;
                 }
-            };
 
-            // Handle disconnect.
-            if header.packet_type == PacketType::Disconnect {
-                let slab_key = header.session_index() as usize;
-                sessions.remove(slab_key);
-                continue;
-            }
-
-            // Check if this packet's session is owned by our worker.
-            let owner = header.worker_id();
-            if owner != worker_id {
-                // Forward to the correct worker via the ring.
-                if (owner as usize) < worker_count {
-                    let ring = ring_mesh.get(worker_id as usize, owner as usize);
-                    if !ring.try_push(addr, data) {
-                        metrics.packets_dropped += 1; // ring full
-                    } else {
-                        metrics.packets_forwarded_out += 1;
+                let header = match protocol::decode(pkt.data) {
+                    Some(h) => h,
+                    None => {
+                        metrics.packets_dropped += 1;
+                        continue;
                     }
-                } else {
-                    metrics.packets_dropped += 1;
-                }
-                continue;
-            }
+                };
 
-            // Dynamically learn the endpoint and get the peer's address.
-            let slab_key = header.session_index() as usize;
-            match sessions.learn_and_relay(slab_key, header.is_peer_b(), addr, now) {
-                LookupResult::Relay { peer_addr, slab_key } => {
-                    // Don't forward to 0.0.0.0:0 (invalid argument to sendmmsg)
-                    if peer_addr != crate::session::CompactAddr::ZERO {
-                        // Relay: strip the 5-byte header and forward the payload.
-                        let payload = &data[protocol::HEADER_SIZE..];
-                        if send.queue(peer_addr, payload) {
-                            // Batch is full — flush now.
-                            flush_send(fd, &mut send, &mut metrics);
+                // Route to owning worker before inspecting session state.
+                let owner = header.worker_id();
+                if owner != worker_id {
+                    let owner_idx = owner as usize;
+                    if owner_idx < worker_count {
+                        if let Some(prod) =
+                            rings.outgoing.get_mut(owner_idx).and_then(Option::as_mut)
+                        {
+                            if prod.try_push(pkt.addr, pkt.data) {
+                                metrics.packets_forwarded_out += 1;
+                                forwarded_mask |= 1u64 << owner_idx;
+                            } else {
+                                metrics.ring_drops += 1;
+                                metrics.packets_dropped += 1;
+                            }
+                        } else {
+                            metrics.packets_dropped += 1;
                         }
-                        metrics.packets_relayed += 1;
                     } else {
                         metrics.packets_dropped += 1;
                     }
-                    sessions.touch(slab_key, now);
+                    continue;
                 }
-                LookupResult::Pending => {
-                    // Session exists but peer hasn't joined yet; drop.
-                    metrics.packets_dropped += 1;
-                }
-                LookupResult::NotFound => {
-                    metrics.packets_dropped += 1;
+
+                // SAFETY: `pkt.data` points into `recv.bufs[i]`, which stays immutable
+                // for the duration of this `if count > 0` block; `send` is flushed
+                // unconditionally below before `recv` is mutated again.
+                process_local_packet::<true>(
+                    fd,
+                    header,
+                    pkt.addr,
+                    pkt.data,
+                    send.as_mut(),
+                    &mut sessions,
+                    &mut metrics,
+                    now_ms,
+                );
+            }
+
+            // ── 5. Flush all zero-copy queued sends before next recv_batch ─
+            if send.pending() > 0 {
+                flush_send(fd, send.as_mut(), &mut metrics);
+            }
+
+            // Wake any sleeping destination workers once per batch (Dekker barrier).
+            if forwarded_mask != 0 {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let mut mask = forwarded_mask;
+                while mask != 0 {
+                    let dst = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    wakeups[dst].wake_if_sleeping();
                 }
             }
         }
 
-        // ── 5. Flush any remaining queued sends ──────────────────────
-        if send.pending > 0 {
-            flush_send(fd, &mut send, &mut metrics);
+        // ── 6. Time-based incremental timeout sweep (every 250ms) ────────
+        if now_ms.saturating_sub(last_sweep_ms) >= 250 {
+            last_sweep_ms = now_ms;
+            let reaped = sessions.sweep_batch(sweep_batch_slots, now_ms);
+            if reaped > 0 {
+                metrics.sessions_expired += reaped as u64;
+                log::debug!("[worker-{}] reaped {} expired sessions", worker_id, reaped);
+            }
         }
 
-        // ── 6. Periodic maintenance ──────────────────────────────────
-        let reaped = sessions.maybe_sweep(false, now);
-        if reaped > 0 {
-            metrics.sessions_expired += reaped as u64;
-            log::debug!("[worker-{}] reaped {} expired sessions", worker_id, reaped);
+        // ── 7. Adaptive idle strategy ────────────────────────────────────
+        if did_work {
+            last_work_us = clock.now_micros();
+        } else if config.busy_poll {
+            std::hint::spin_loop();
+        } else {
+            let idle_us = clock.now_micros().saturating_sub(last_work_us);
+            if idle_us < config.idle_spin_us {
+                std::hint::spin_loop();
+            } else {
+                // Dekker handshake: announce sleeping, fence, re-check work sources.
+                my_wakeup.set_sleeping(true);
+                std::sync::atomic::fence(Ordering::SeqCst);
+
+                let work_pending = shutdown.load(Ordering::Relaxed)
+                    || rings.has_incoming()
+                    || drain_commands(worker_id, cmd_rx, &mut sessions, &mut metrics, now_ms) > 0;
+
+                if work_pending {
+                    my_wakeup.set_sleeping(false);
+                    last_work_us = clock.now_micros();
+                } else {
+                    metrics.idle_parks += 1;
+                    io::poll_for_work(fd, my_wakeup, IDLE_POLL_TIMEOUT_MS);
+                    my_wakeup.set_sleeping(false);
+                    clock.tick();
+                    last_work_us = clock.now_micros();
+                }
+            }
+        }
+    }
+
+    // Drain any final queued sends and synchronize gauges before exiting.
+    if send.pending() > 0 {
+        flush_send(fd, send.as_mut(), &mut metrics);
+    }
+    metrics.sessions_active = sessions.active_count();
+    metrics.sessions_pending = sessions.pending_count();
+
+    log::info!("[worker-{}] shutting down ({})", worker_id, metrics);
+    metrics
+}
+
+// ---------------------------------------------------------------------------
+// Unified local packet handler
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn process_local_packet<const ZERO_COPY: bool>(
+    fd: RawFd,
+    header: PacketHeader,
+    addr: PeerAddr,
+    data: &[u8],
+    mut send: Pin<&mut SendState>,
+    sessions: &mut SessionTable,
+    metrics: &mut WorkerMetrics,
+    now_ms: u64,
+) {
+    let slab_key = header.session_index();
+    let generation = header.generation();
+    let is_peer_b = header.is_peer_b();
+
+    match header.packet_type {
+        PacketType::Data => {
+            match sessions.learn_and_relay(slab_key, generation, is_peer_b, addr, now_ms) {
+                LookupResult::Relay { peer_addr } => {
+                    if !peer_addr.is_none() {
+                        let payload = &data[protocol::HEADER_SIZE..];
+                        let full = if ZERO_COPY {
+                            // SAFETY: Caller guarantees `data` remains valid until `send_batch` flushes.
+                            unsafe { send.as_mut().queue_zero_copy(peer_addr, payload) }
+                        } else {
+                            send.as_mut().queue(peer_addr, payload)
+                        };
+                        if full {
+                            flush_send(fd, send, metrics);
+                        }
+                        metrics.packets_relayed += 1;
+                        metrics.bytes_relayed += payload.len() as u64;
+                    } else {
+                        metrics.packets_dropped += 1;
+                    }
+                }
+                LookupResult::Pending | LookupResult::NotFound => {
+                    metrics.packets_dropped += 1;
+                }
+            }
+        }
+        PacketType::Heartbeat => {
+            if sessions.heartbeat(slab_key, generation, is_peer_b, addr, now_ms) {
+                metrics.heartbeats_received += 1;
+            } else {
+                metrics.packets_dropped += 1;
+            }
+        }
+        PacketType::Disconnect => {
+            if sessions.remove_checked(slab_key, generation) {
+                metrics.disconnects_received += 1;
+                metrics.sessions_closed += 1;
+            } else {
+                metrics.packets_dropped += 1;
+            }
         }
     }
 }
@@ -177,134 +309,115 @@ pub fn run_worker(
 
 fn drain_commands(
     worker_id: u8,
-    cmd_rx: &std::sync::mpsc::Receiver<WorkerCommand>,
+    cmd_rx: &mpsc::Receiver<WorkerCommand>,
     sessions: &mut SessionTable,
     metrics: &mut WorkerMetrics,
-    now: u32,
-) {
+    now_ms: u64,
+) -> usize {
+    let mut processed = 0usize;
     for _ in 0..MAX_COMMANDS_PER_ITER {
         match cmd_rx.try_recv() {
-            Ok(cmd) => match cmd {
-                WorkerCommand::CreateSession {
-                    join_code,
-                    response_tx,
-                } => {
-                    let token = sessions.create(join_code, now);
-                    metrics.sessions_created += 1;
-                    metrics.sessions_pending += 1;
-                    let _ = response_tx.send(Ok(token));
-                    log::debug!(
-                        "[worker-{}] created session token={:#010x} join_code={}",
-                        worker_id,
-                        token,
-                        join_code
-                    );
-                }
-                WorkerCommand::JoinSession {
-                    join_code,
-                    response_tx,
-                } => match sessions.join(join_code, now) {
-                    Ok(token) => {
-                        metrics.sessions_active += 1;
-                        if metrics.sessions_pending > 0 {
-                            metrics.sessions_pending -= 1;
+            Ok(cmd) => {
+                processed += 1;
+                match cmd {
+                    WorkerCommand::Create {
+                        join_code,
+                        response_tx,
+                    } => {
+                        let res = sessions.create(join_code, now_ms);
+                        if let Ok(token) = res {
+                            metrics.sessions_created += 1;
+                            log::debug!(
+                                "[worker-{}] created session token={} join_code={}",
+                                worker_id,
+                                protocol::format_token(token),
+                                protocol::format_join_code(join_code),
+                            );
                         }
-                        let _ = response_tx.send(Ok(token));
-                        log::debug!(
-                            "[worker-{}] joined session token={:#010x} join_code={}",
-                            worker_id,
-                            token,
-                            join_code
-                        );
+                        let _ = response_tx.send(res);
                     }
-                    Err(e) => {
-                        let _ = response_tx.send(Err(e.to_string()));
+                    WorkerCommand::Join {
+                        join_code,
+                        response_tx,
+                    } => {
+                        let res = sessions.join(join_code, now_ms);
+                        if let Ok(token) = res {
+                            log::debug!(
+                                "[worker-{}] joined session token={} join_code={}",
+                                worker_id,
+                                protocol::format_token(token),
+                                protocol::format_join_code(join_code),
+                            );
+                        }
+                        let _ = response_tx.send(res);
                     }
-                },
-                WorkerCommand::DestroySession { token } => {
-                    sessions.remove_by_token(token);
-                    if metrics.sessions_active > 0 {
-                        metrics.sessions_active -= 1;
+                    WorkerCommand::Destroy { token, response_tx } => {
+                        let removed = sessions.remove_by_token(token);
+                        if removed {
+                            metrics.sessions_closed += 1;
+                            log::debug!(
+                                "[worker-{}] destroyed session token={}",
+                                worker_id,
+                                protocol::format_token(token),
+                            );
+                        }
+                        let _ = response_tx.send(removed);
                     }
-                    log::debug!(
-                        "[worker-{}] destroyed session token={:#010x}",
-                        worker_id,
-                        token
-                    );
+                    WorkerCommand::GetMetrics { response_tx } => {
+                        metrics.sessions_active = sessions.active_count();
+                        metrics.sessions_pending = sessions.pending_count();
+                        let _ = response_tx.send(metrics.clone());
+                    }
                 }
-            },
-            Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                log::warn!("[worker-{}] command channel disconnected", worker_id);
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+    processed
+}
+
+fn drain_rings(
+    fd: RawFd,
+    rings: &mut WorkerRings,
+    mut send: Pin<&mut SendState>,
+    sessions: &mut SessionTable,
+    metrics: &mut WorkerMetrics,
+    now_ms: u64,
+) -> usize {
+    let mut drained = 0usize;
+    for consumer in &mut rings.incoming {
+        for _ in 0..MAX_RING_DRAIN_PER_SRC {
+            let popped = consumer.try_pop_with(|addr, data| {
+                metrics.packets_forwarded_in += 1;
+                if let Some(header) = protocol::decode(data) {
+                    process_local_packet::<false>(
+                        fd,
+                        header,
+                        addr,
+                        data,
+                        send.as_mut(),
+                        sessions,
+                        metrics,
+                        now_ms,
+                    );
+                } else {
+                    metrics.packets_dropped += 1;
+                }
+            });
+            if popped.is_some() {
+                drained += 1;
+            } else {
                 break;
             }
         }
     }
-}
-
-fn drain_rings(
-    worker_id: u8,
-    fd: std::os::unix::io::RawFd,
-    ring_mesh: &Arc<RingMesh>,
-    send: &mut SendState,
-    sessions: &mut SessionTable,
-    metrics: &mut WorkerMetrics,
-    now: u32,
-) {
-    let worker_count = ring_mesh.worker_count();
-    for src in 0..worker_count {
-        if src == worker_id as usize {
-            continue;
-        }
-        let ring = ring_mesh.get(src, worker_id as usize);
-        for _ in 0..MAX_RING_DRAIN {
-            match ring.try_pop() {
-                Some((addr, data)) => {
-                    metrics.packets_forwarded_in += 1;
-
-                    // Parse header to get session index.
-                    let header = match protocol::decode(data) {
-                        Some(h) => h,
-                        None => {
-                            metrics.packets_dropped += 1;
-                            continue;
-                        }
-                    };
-
-                    // Look up session by index directly and learn the source address.
-                    let slab_key = header.session_index() as usize;
-                    match sessions.learn_and_relay(slab_key, header.is_peer_b(), addr, now) {
-                        LookupResult::Relay { peer_addr, slab_key } => {
-                            if peer_addr != crate::session::CompactAddr::ZERO {
-                                let payload = &data[protocol::HEADER_SIZE..];
-                                if send.queue(peer_addr, payload) {
-                                    flush_send(fd, send, metrics);
-                                }
-                                metrics.packets_relayed += 1;
-                            } else {
-                                metrics.packets_dropped += 1;
-                            }
-                            sessions.touch(slab_key, now);
-                        }
-                        _ => {
-                            metrics.packets_dropped += 1;
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
-    }
+    drained
 }
 
 #[inline]
-fn flush_send(fd: std::os::unix::io::RawFd, send: &mut SendState, metrics: &mut WorkerMetrics) {
-    match io::send_batch(fd, send) {
-        Ok(_) => {
-            metrics.send_syscalls += 1;
-        }
-        Err(e) => {
-            log::error!("sendmmsg error: {}", e);
-        }
-    }
+fn flush_send(fd: RawFd, send: Pin<&mut SendState>, metrics: &mut WorkerMetrics) {
+    let outcome = io::send_batch(fd, send);
+    metrics.send_syscalls += outcome.syscalls;
+    metrics.send_errors += outcome.errors as u64;
 }

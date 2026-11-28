@@ -62,11 +62,14 @@ All options can be configured via CLI flags or environment variables (CLI flags 
 
 ### Linux Kernel Tuning (Production)
 
-To prevent the kernel from clamping socket buffers (the server logs a warning on startup if clamped):
+To prevent the kernel from clamping socket buffers (the server logs a warning on startup if clamped), configure the host sysctls (`deployService.sh` applies and persists these automatically on GCP):
 
 ```bash
-sudo sysctl -w net.core.rmem_max=16777216
-sudo sysctl -w net.core.wmem_max=16777216
+sudo sysctl -w net.core.rmem_max=16777216 \
+               net.core.wmem_max=16777216 \
+               net.core.rmem_default=8388608 \
+               net.core.wmem_default=8388608 \
+               net.core.netdev_max_backlog=16384
 ```
 
 ## Control-Plane HTTP API

@@ -277,6 +277,7 @@ fn print_throughput_report(
     let avg_recv_batch = metrics.packets_received as f64 / metrics.recv_syscalls.max(1) as f64;
     let avg_send_batch = metrics.packets_relayed as f64 / metrics.send_syscalls.max(1) as f64;
 
+    // Subtract the 2 registration heartbeats per flow? Just display exact server counters.
     eprintln!("\n╔{border}╗");
     eprintln!("║  {:<59} ║", label);
     eprintln!("╠{border}╣");
@@ -287,6 +288,16 @@ fn print_throughput_report(
     eprintln!(
         "║  Delivered  : {:<46} ║",
         format!("{received} pkts ({loss_pct:.2}% loss) in {:.1} ms", secs * 1000.0)
+    );
+    eprintln!(
+        "║  Pipeline   : {:<46} ║",
+        format!(
+            "rx={} tx={} drop={} err={}",
+            metrics.packets_received,
+            metrics.packets_relayed,
+            metrics.packets_dropped,
+            metrics.send_errors
+        )
     );
     eprintln!(
         "║  Throughput : {:<46} ║",

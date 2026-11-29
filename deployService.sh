@@ -19,21 +19,31 @@ SYSCTL_ARGS=(
     "net.core.netdev_max_backlog=16384"
 )
 
-# Startup & deploy script run on Container-Optimized OS (COS).
-# Replaces the discontinued `create-with-container` / `update-container` agent.
-STARTUP_SCRIPT="#!/usr/bin/env bash
+# Write the startup script to a temporary file so `--metadata-from-file` passes
+# commas and `=` characters verbatim without gcloud splitting metadata items.
+TMP_SCRIPT="$(mktemp)"
+trap 'rm -f "$TMP_SCRIPT"' EXIT
+
+cat > "$TMP_SCRIPT" <<EOF
+#!/usr/bin/env bash
 set -euo pipefail
 
 # 1. Apply host UDP kernel buffer & backlog tuning
 sysctl -w ${SYSCTL_ARGS[*]}
 
-# 2. Authenticate Docker against GCR / Artifact Registry using VM service account
+# 2. Open Container-Optimized OS host firewall (default INPUT policy is DROP)
+iptables -C INPUT -p tcp --dport 8080 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 8080 -j ACCEPT
+iptables -C INPUT -p udp --dport 7878 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 7878 -j ACCEPT
+ip6tables -C INPUT -p tcp --dport 8080 -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p tcp --dport 8080 -j ACCEPT || true
+ip6tables -C INPUT -p udp --dport 7878 -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p udp --dport 7878 -j ACCEPT || true
+
+# 3. Authenticate Docker against GCR / Artifact Registry using VM service account
 mkdir -p /var/lib/udp-relay
 export HOME=/var/lib/udp-relay
 docker-credential-gcr configure-docker --registries=gcr.io,us-central1-docker.pkg.dev
 
-# 3. Pull latest image and (re)start container with host networking
-docker pull \"$FULL_IMAGE_PATH\"
+# 4. Pull latest image and (re)start container with host networking
+docker pull "$FULL_IMAGE_PATH"
 
 if docker ps -a --format '{{.Names}}' | grep -qx '$CONTAINER_NAME'; then
     docker stop -t 10 '$CONTAINER_NAME' || true
@@ -46,11 +56,11 @@ docker run -d \\
     --network=host \\
     --log-opt max-size=10m \\
     --log-opt max-file=3 \\
-    \"$FULL_IMAGE_PATH\"
+    "$FULL_IMAGE_PATH"
 
 # Clean up dangling previous images to keep boot disk tidy
 docker image prune -f >/dev/null 2>&1 || true
-"
+EOF
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -73,13 +83,13 @@ if gcloud compute instances describe "$INSTANCE_NAME" --zone "$ZONE" >/dev/null 
     echo "Updating startup-script metadata on existing VM: $INSTANCE_NAME"
     gcloud compute instances add-metadata "$INSTANCE_NAME" \
         --zone "$ZONE" \
-        --metadata="startup-script=$STARTUP_SCRIPT" \
+        --metadata-from-file="startup-script=$TMP_SCRIPT" \
         --quiet
 
-    echo "Applying sysctls and rolling container on $INSTANCE_NAME..."
-    gcloud compute ssh "$INSTANCE_NAME" \
+    echo "Resetting $INSTANCE_NAME to apply updated startup-script (~10s; keeps same IP)..."
+    gcloud compute instances reset "$INSTANCE_NAME" \
         --zone "$ZONE" \
-        --command="sudo bash -s" <<< "$STARTUP_SCRIPT"
+        --quiet
 else
     echo "Creating new Container-Optimized OS VM: $INSTANCE_NAME"
     gcloud compute instances create "$INSTANCE_NAME" \
@@ -89,8 +99,9 @@ else
         --image-project=cos-cloud \
         --tags "udp-relay-node" \
         --scopes=storage-ro,logging-write,monitoring-write \
-        --metadata="startup-script=$STARTUP_SCRIPT" \
+        --metadata-from-file="startup-script=$TMP_SCRIPT" \
         --quiet
+    echo "Note: startup-script is pulling and starting '$CONTAINER_NAME' on boot (~30s)."
 fi
 
 echo "Deploy Service Success"

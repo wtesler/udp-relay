@@ -63,7 +63,8 @@ fn http_req(
     path: &str,
     auth_bearer: Option<&str>,
 ) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect(addr).ok()?;
+    let sock_addr: SocketAddr = addr.parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
 
     match auth_bearer {

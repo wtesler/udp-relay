@@ -22,7 +22,7 @@ extern "C" fn handle_termination_signal(_sig: libc::c_int) {
 fn install_signal_handlers() {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handle_termination_signal as usize;
+        sa.sa_sigaction = handle_termination_signal as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         sa.sa_flags = 0;
 

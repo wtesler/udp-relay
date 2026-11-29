@@ -7,18 +7,17 @@ WORKDIR /app
 # Override with e.g. `--build-arg TARGET_CPU=x86-64-v3` for older hosts.
 ARG TARGET_CPU=x86-64-v4
 
-# Cache dependency compilation in its own Docker layer.
+# Cache crate downloads in their own layer (cargo fetch does not compile,
+# avoiding false unused_dependencies warnings and double LTO passes on Cloud Build).
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src \
-    && echo "pub fn _dummy() {}" > src/lib.rs \
     && echo "fn main() {}" > src/main.rs \
-    && RUSTFLAGS="-C target-cpu=${TARGET_CPU}" cargo build --locked --release --target x86_64-unknown-linux-gnu \
+    && cargo fetch --locked --target x86_64-unknown-linux-gnu \
     && rm -rf src
 
-# Build the actual crate.
+# Build the release binary in a single pass.
 COPY src ./src
-RUN touch src/lib.rs src/main.rs \
-    && RUSTFLAGS="-C target-cpu=${TARGET_CPU}" cargo build --locked --release --target x86_64-unknown-linux-gnu
+RUN RUSTFLAGS="-C target-cpu=${TARGET_CPU}" cargo build --locked --release --target x86_64-unknown-linux-gnu
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 WORKDIR /app

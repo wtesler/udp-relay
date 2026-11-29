@@ -56,15 +56,30 @@ fn http_req(
     path: &str,
     auth_bearer: Option<&str>,
 ) -> Option<(u16, String)> {
+    http_req_body(method, addr, path, auth_bearer, None)
+}
+
+fn http_req_body(
+    method: &str,
+    addr: &str,
+    path: &str,
+    auth_bearer: Option<&str>,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(addr).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
 
-    match auth_bearer {
-        Some(key) => write!(
+    let auth_hdr = match auth_bearer {
+        Some(key) => format!("Authorization: Bearer {key}\r\n"),
+        None => String::new(),
+    };
+    match body {
+        Some(b) => write!(
             stream,
-            "{method} {path} HTTP/1.0\r\nAuthorization: Bearer {key}\r\n\r\n"
+            "{method} {path} HTTP/1.0\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
         ),
-        None => write!(stream, "{method} {path} HTTP/1.0\r\n\r\n"),
+        None => write!(stream, "{method} {path} HTTP/1.0\r\n{auth_hdr}\r\n"),
     }
     .ok()?;
 
@@ -318,18 +333,218 @@ fn relay_spsc_ring_fallback_multi_worker() {
         assert_eq!(dropped, 0);
         assert_eq!(rtts.len(), 20);
         a.send_to(&disconnect_packet(*ta), data_addr).unwrap();
+        b.send_to(&disconnect_packet(*tb), data_addr).unwrap();
     }
     thread::sleep(Duration::from_millis(60));
 
     let metrics = srv.shutdown();
     assert_eq!(metrics.packets_relayed, 4 * 20 * 2);
-    assert_eq!(metrics.disconnects_received, 4);
+    assert_eq!(metrics.disconnects_received, 8);
     assert_eq!(metrics.sessions_active, 0);
+    assert_eq!(metrics.sessions_pending, 0);
+    assert_eq!(metrics.sessions_closed, 4);
     assert!(
         metrics.packets_forwarded_out > 0,
         "SPSC fallback mode should exercise cross-worker ring forwarding"
     );
     assert_eq!(metrics.packets_forwarded_out, metrics.packets_forwarded_in);
+}
+
+#[test]
+fn multi_peer_room_broadcast_and_32_peer_limit() {
+    let srv = RelayServer::start(test_config(4)).unwrap();
+    let data_addr = srv.data_addr();
+    let control_addr = srv.control_addr().to_string();
+    wait_for_health(&control_addr);
+
+    // Default POST /sessions creates a 32-peer room.
+    let (status, body) = http_req("POST", &control_addr, "/sessions", None).unwrap();
+    assert_eq!(status, 201);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["max_peers"].as_u64().unwrap(), 32);
+    assert_eq!(v["peer_id"].as_u64().unwrap(), 0);
+    let join_code = v["join_code"].as_str().unwrap().to_string();
+
+    let mut peers: Vec<(UdpSocket, u32)> = Vec::with_capacity(32);
+    let s0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s0.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+    peers.push((s0, protocol::parse_token(v["session_token"].as_str().unwrap()).unwrap()));
+
+    for expected_id in 1..32u64 {
+        let (status, body) = http_req(
+            "POST",
+            &control_addr,
+            &format!("/sessions/{join_code}/join"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(status, 200, "join #{expected_id} failed: {body}");
+        let jv: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(jv["peer_id"].as_u64().unwrap(), expected_id);
+        assert_eq!(jv["peer_count"].as_u64().unwrap(), expected_id + 1);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+        peers.push((
+            sock,
+            protocol::parse_token(jv["session_token"].as_str().unwrap()).unwrap(),
+        ));
+    }
+
+    // 33rd peer must be rejected with 409 Conflict.
+    assert_eq!(
+        http_req(
+            "POST",
+            &control_addr,
+            &format!("/sessions/{join_code}/join"),
+            None
+        )
+        .unwrap()
+        .0,
+        409
+    );
+
+    // All 32 peers register NAT via Heartbeat.
+    for (sock, tok) in &peers {
+        sock.send_to(&heartbeat_packet(*tok), data_addr).unwrap();
+    }
+    thread::sleep(Duration::from_millis(80));
+
+    // Peer 0 broadcasts -> ALL 31 other peers receive it, Peer 0 does not echo to itself.
+    let msg0 = b"hello-from-peer-0";
+    peers[0].0.send_to(&data_packet(peers[0].1, msg0), data_addr).unwrap();
+
+    let mut buf = [0u8; 128];
+    for (idx, (sock, _)) in peers.iter().enumerate().skip(1) {
+        let (n, _) = sock
+            .recv_from(&mut buf)
+            .unwrap_or_else(|e| panic!("peer {idx} missed broadcast from peer 0: {e}"));
+        assert_eq!(&buf[..n], msg0);
+    }
+    peers[0].0.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+    assert!(peers[0].0.recv_from(&mut buf).is_err(), "sender must not receive own broadcast");
+    peers[0].0.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+
+    // Peer 15 broadcasts -> ALL 31 other peers (including Peer 0 and Peer 31) receive it.
+    let msg15 = b"hello-from-peer-15";
+    peers[15].0.send_to(&data_packet(peers[15].1, msg15), data_addr).unwrap();
+    for (idx, (sock, _)) in peers.iter().enumerate() {
+        if idx == 15 {
+            continue;
+        }
+        let (n, _) = sock
+            .recv_from(&mut buf)
+            .unwrap_or_else(|e| panic!("peer {idx} missed broadcast from peer 15: {e}"));
+        assert_eq!(&buf[..n], msg15);
+    }
+
+    let metrics = srv.shutdown();
+    assert_eq!(metrics.heartbeats_received, 32);
+    assert_eq!(metrics.packets_relayed, 62); // 31 + 31
+    assert_eq!(metrics.packets_forwarded_out, 0); // 100% kernel cBPF steered
+}
+
+#[test]
+fn multi_peer_mid_session_join_leave_and_kick() {
+    let srv = RelayServer::start(test_config(2)).unwrap();
+    let data_addr = srv.data_addr();
+    let control_addr = srv.control_addr().to_string();
+    wait_for_health(&control_addr);
+
+    // Create 4-peer room and join Peers 0, 1, 2.
+    let (status, body) = http_req_body(
+        "POST",
+        &control_addr,
+        "/sessions",
+        None,
+        Some(r#"{"max_peers":4}"#),
+    )
+    .unwrap();
+    assert_eq!(status, 201);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let join_code = v["join_code"].as_str().unwrap().to_string();
+    let t0 = protocol::parse_token(v["session_token"].as_str().unwrap()).unwrap();
+
+    let join = || -> u32 {
+        let (st, b) = http_req(
+            "POST",
+            &control_addr,
+            &format!("/sessions/{join_code}/join"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        protocol::parse_token(serde_json::from_str::<Value>(&b).unwrap()["session_token"].as_str().unwrap()).unwrap()
+    };
+
+    let t1 = join();
+    let t2 = join();
+
+    let s0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for s in [&s0, &s1, &s2] {
+        s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    }
+
+    s0.send_to(&heartbeat_packet(t0), data_addr).unwrap();
+    s1.send_to(&heartbeat_packet(t1), data_addr).unwrap();
+    s2.send_to(&heartbeat_packet(t2), data_addr).unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    // Peer 1 leaves via UDP Disconnect -> Peers 0 and 2 continue talking!
+    s1.send_to(&disconnect_packet(t1), data_addr).unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    let mut buf = [0u8; 64];
+    s0.send_to(&data_packet(t0, b"still-here"), data_addr).unwrap();
+    let (n, _) = s2.recv_from(&mut buf).expect("peer 2 should still receive from peer 0");
+    assert_eq!(&buf[..n], b"still-here");
+    assert!(s1.recv_from(&mut buf).is_err(), "disconnected peer 1 must receive nothing");
+
+    // Departed Peer 1's spoofed packet must be dropped.
+    s1.send_to(&data_packet(t1, b"ghost"), data_addr).unwrap();
+    assert!(s0.recv_from(&mut buf).is_err());
+
+    // Peer 3 joins mid-session!
+    let t3 = join();
+    let s3 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s3.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    s3.send_to(&heartbeat_packet(t3), data_addr).unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    s0.send_to(&data_packet(t0, b"welcome-p3"), data_addr).unwrap();
+    let (n, _) = s2.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"welcome-p3");
+    let (n, _) = s3.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"welcome-p3");
+
+    // Control plane kicks Peer 2 via DELETE /sessions/<token>/peer
+    let (status, _) = http_req(
+        "DELETE",
+        &control_addr,
+        &format!("/sessions/{}/peer", protocol::format_token(t2)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 204);
+
+    // Peers 0 and 3 still communicate; Peer 2 gets nothing
+    s3.send_to(&data_packet(t3, b"p3-to-p0"), data_addr).unwrap();
+    let (n, _) = s0.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"p3-to-p0");
+    assert!(s2.recv_from(&mut buf).is_err());
+
+    // Room info shows 2 remaining peers
+    let (status, info_body) = http_req(
+        "GET",
+        &control_addr,
+        &format!("/sessions/{}", protocol::format_token(t0)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    let info: Value = serde_json::from_str(&info_body).unwrap();
+    assert_eq!(info["peer_count"].as_u64().unwrap(), 2);
 }
 
 #[test]
@@ -488,23 +703,33 @@ fn disconnect_packet_closes_session_across_workers() {
     let (n, _) = b.recv_from(&mut buf).expect("session 2 should survive");
     assert_eq!(&buf[..n], b"still-alive");
 
-    // Send valid Disconnect for session 1 (from a separate socket so SO_REUSEPORT
-    // may land on any worker and forward across rings).
+    // Disconnect Peer A on session 1 -> session 1 drops from active to pending,
+    // Peer A's subsequent packets are rejected, and Peer B has no targets.
     let d = UdpSocket::bind("127.0.0.1:0").unwrap();
     d.send_to(&disconnect_packet(ta1), data_addr).unwrap();
     thread::sleep(Duration::from_millis(80));
 
-    // Session 1 traffic must now be dropped.
     a.send_to(&data_packet(ta1, b"should-drop"), data_addr)
         .unwrap();
     assert!(
         b.recv_from(&mut buf).is_err(),
-        "session 1 should be closed after Disconnect"
+        "session 1 should reject Peer A after Disconnect"
     );
 
     let m = get_metrics_json(&control_addr);
     assert_eq!(m["sessions_active"].as_u64().unwrap(), 1);
+    assert_eq!(m["sessions_pending"].as_u64().unwrap(), 1);
     assert_eq!(m["disconnects_received"].as_u64().unwrap(), 1);
+    assert_eq!(m["sessions_closed"].as_u64().unwrap(), 0);
+
+    // Disconnect Peer B (last member) on session 1 -> closes the entire session.
+    d.send_to(&disconnect_packet(tb1), data_addr).unwrap();
+    thread::sleep(Duration::from_millis(80));
+
+    let m = get_metrics_json(&control_addr);
+    assert_eq!(m["sessions_active"].as_u64().unwrap(), 1);
+    assert_eq!(m["sessions_pending"].as_u64().unwrap(), 0);
+    assert_eq!(m["disconnects_received"].as_u64().unwrap(), 2);
     assert_eq!(m["sessions_closed"].as_u64().unwrap(), 1);
 }
 
@@ -562,21 +787,66 @@ fn session_timeout_reaps_pending_and_active_sessions() {
         .unwrap()
         .to_string();
 
-    // 2. Active session kept alive with heartbeats while pending session expires
-    let (token_a, _token_b, _) = create_and_join(&control_addr);
-    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // 2. 3-peer active room: Peers A and B keep heartbeating, while Peer C goes silent!
+    let (token_a, token_b, active_jc) = create_and_join(&control_addr);
+    let (st, body_c) = http_req(
+        "POST",
+        &control_addr,
+        &format!("/sessions/{active_jc}/join"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let token_c = protocol::parse_token(
+        serde_json::from_str::<Value>(&body_c).unwrap()["session_token"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
 
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+    c.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+    c.send_to(&heartbeat_packet(token_c), data_addr).unwrap();
+
+    // Keep Peers A & B alive for ~1.8s while Peer C and the pending session time out.
     for _ in 0..5 {
-        thread::sleep(Duration::from_millis(450));
+        thread::sleep(Duration::from_millis(360));
         a.send_to(&heartbeat_packet(token_a), data_addr).unwrap();
+        b.send_to(&heartbeat_packet(token_b), data_addr).unwrap();
     }
 
-    // Pending session should now be reaped, while active session is still alive!
+    // Pending session expired completely; silent Peer C was evicted from the 3-peer room;
+    // active room survives with 2 peers (A & B)!
     let m = get_metrics_json(&control_addr);
     assert_eq!(m["sessions_pending"].as_u64().unwrap(), 0);
     assert_eq!(m["sessions_active"].as_u64().unwrap(), 1);
     assert_eq!(m["sessions_expired"].as_u64().unwrap(), 1);
+    assert_eq!(m["peers_expired"].as_u64().unwrap(), 2); // 1 from pending + Peer C
 
+    let (st, info_body) = http_req(
+        "GET",
+        &control_addr,
+        &format!("/sessions/{}", protocol::format_token(token_a)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&info_body).unwrap()["peer_count"]
+            .as_u64()
+            .unwrap(),
+        2
+    );
+
+    // Evicted Peer C must no longer receive traffic from A
+    a.send_to(&data_packet(token_a, b"only-a-and-b"), data_addr)
+        .unwrap();
+    let mut buf = [0u8; 64];
+    assert!(c.recv_from(&mut buf).is_err(), "timed-out Peer C must be evicted");
+
+    // Pending join code is gone
     let (status, _) = http_req(
         "POST",
         &control_addr,
@@ -586,11 +856,38 @@ fn session_timeout_reaps_pending_and_active_sessions() {
     .unwrap();
     assert_eq!(status, 404);
 
-    // Now stop sending heartbeats; active session should also expire within ~2.2s
-    thread::sleep(Duration::from_millis(2300));
+    // Now stop sending heartbeats on A & B; all remaining peers time out and the
+    // session is deleted completely!
+    thread::sleep(Duration::from_millis(2000));
     let m = get_metrics_json(&control_addr);
     assert_eq!(m["sessions_active"].as_u64().unwrap(), 0);
+    assert_eq!(m["sessions_pending"].as_u64().unwrap(), 0);
     assert_eq!(m["sessions_expired"].as_u64().unwrap(), 2);
+    assert_eq!(m["peers_expired"].as_u64().unwrap(), 4);
+
+    // Session token & join code are completely deleted
+    assert_eq!(
+        http_req(
+            "GET",
+            &control_addr,
+            &format!("/sessions/{}", protocol::format_token(token_a)),
+            None
+        )
+        .unwrap()
+        .0,
+        404
+    );
+    assert_eq!(
+        http_req(
+            "POST",
+            &control_addr,
+            &format!("/sessions/{active_jc}/join"),
+            None
+        )
+        .unwrap()
+        .0,
+        404
+    );
 }
 
 #[test]
@@ -648,13 +945,41 @@ fn control_plane_edge_cases_and_capacity_enforcement() {
         200
     );
 
-    // Fill capacity (4 sessions across 2 workers)
+    // Invalid max_peers & malformed JSON rejected with 400
+    assert_eq!(
+        http_req_body("POST", &control_addr, "/sessions", None, Some(r#"{"max_peers":1}"#))
+            .unwrap()
+            .0,
+        400
+    );
+    assert_eq!(
+        http_req_body("POST", &control_addr, "/sessions", None, Some(r#"{"max_peers":33}"#))
+            .unwrap()
+            .0,
+        400
+    );
+    assert_eq!(
+        http_req_body("POST", &control_addr, "/sessions", None, Some("{bad json"))
+            .unwrap()
+            .0,
+        400
+    );
+
+    // Fill capacity (4 sessions across 2 workers, each with max_peers=2)
     let mut tokens = Vec::new();
     let mut join_codes = Vec::new();
     for _ in 0..4 {
-        let (status, body) = http_req("POST", &control_addr, "/sessions", None).unwrap();
+        let (status, body) = http_req_body(
+            "POST",
+            &control_addr,
+            "/sessions",
+            None,
+            Some(r#"{"max_peers":2}"#),
+        )
+        .unwrap();
         assert_eq!(status, 201, "expected 201, got {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["max_peers"].as_u64().unwrap(), 2);
         tokens.push(v["session_token"].as_str().unwrap().to_string());
         join_codes.push(v["join_code"].as_str().unwrap().to_string());
     }
@@ -663,7 +988,7 @@ fn control_plane_edge_cases_and_capacity_enforcement() {
     let (status, _) = http_req("POST", &control_addr, "/sessions", None).unwrap();
     assert_eq!(status, 503);
 
-    // Double join: first succeeds (200), second fails (404)
+    // 2-peer room: second peer succeeds (200), third peer fails with 409 Conflict (session full)
     assert_eq!(
         http_req(
             "POST",
@@ -684,8 +1009,17 @@ fn control_plane_edge_cases_and_capacity_enforcement() {
         )
         .unwrap()
         .0,
-        404
+        409
     );
+
+    // GET /sessions/<token> returns room info
+    let (status, info_body) =
+        http_req("GET", &control_addr, &format!("/sessions/{}", tokens[0]), None).unwrap();
+    assert_eq!(status, 200);
+    let info: Value = serde_json::from_str(&info_body).unwrap();
+    assert_eq!(info["peer_count"].as_u64().unwrap(), 2);
+    assert_eq!(info["max_peers"].as_u64().unwrap(), 2);
+    assert!(info["active"].as_bool().unwrap());
 
     // Freeing one slot allows a new session to be created
     assert_eq!(
@@ -777,7 +1111,7 @@ fn malformed_and_truncated_packets_are_dropped() {
     // 2. Invalid packet type
     a.send_to(&[0xFF, 0, 0, 0, 0, 1, 2, 3], data_addr).unwrap();
     // 3. Invalid worker ID (63 when only 2 workers exist)
-    let bad_worker = protocol::make_token(63, false, 0, 0);
+    let bad_worker = protocol::make_token(63, 0, 0, 0);
     a.send_to(&data_packet(bad_worker, b"nope"), data_addr)
         .unwrap();
     // 4. Oversized datagram (> MAX_PACKET_SIZE = 2048 -> triggers MSG_TRUNC)

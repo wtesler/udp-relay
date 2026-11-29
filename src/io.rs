@@ -847,10 +847,10 @@ mod tests {
             let client = std::net::UdpSocket::bind(bind_addr).unwrap();
             let mut recv = RecvState::new(4);
 
-            // Send one packet targeting each worker (both peer A and peer B tokens)
+            // Send one packet targeting each worker (testing multiple peer_ids across 0..32)
             for target_worker in 0..4u8 {
-                for is_peer_b in [false, true] {
-                    let token = protocol::make_token(target_worker, is_peer_b, 42, 0xAB);
+                for peer_id in [0u8, 1, 15, 31] {
+                    let token = protocol::make_token(target_worker, peer_id, 42, 0x1B);
                     let mut pkt = [0u8; 9];
                     protocol::encode(
                         &mut pkt,

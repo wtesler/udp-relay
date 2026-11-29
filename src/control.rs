@@ -4,24 +4,28 @@
 //! with data-plane workers via per-worker `mpsc` channels paired with `eventfd`
 //! wakeups for immediate response even when workers are idle.
 
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::io::WorkerWakeup;
 use crate::metrics::{AggregateMetrics, WorkerMetrics};
-use crate::protocol;
-use crate::session::SessionError;
+use crate::protocol::{self, MAX_PEERS_PER_SESSION, MIN_PEERS_PER_SESSION};
+use crate::session::{DisconnectOutcome, JoinResult, SessionError, SessionInfo};
 
 /// Timeout waiting for a worker thread to reply to a control command.
 const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum retries if a randomly generated 64-bit join code collides.
 const MAX_JOIN_CODE_RETRIES: usize = 3;
+
+/// Maximum JSON request body accepted by control-plane endpoints (4 KiB).
+const MAX_REQUEST_BODY_BYTES: u64 = 4096;
 
 // ---------------------------------------------------------------------------
 // Commands sent to workers
@@ -31,11 +35,20 @@ const MAX_JOIN_CODE_RETRIES: usize = 3;
 pub enum WorkerCommand {
     Create {
         join_code: u64,
+        max_peers: u8,
         response_tx: mpsc::Sender<Result<u32, SessionError>>,
     },
     Join {
         join_code: u64,
-        response_tx: mpsc::Sender<Result<u32, SessionError>>,
+        response_tx: mpsc::Sender<Result<JoinResult, SessionError>>,
+    },
+    Info {
+        token: u32,
+        response_tx: mpsc::Sender<Option<SessionInfo>>,
+    },
+    DisconnectPeer {
+        token: u32,
+        response_tx: mpsc::Sender<DisconnectOutcome>,
     },
     Destroy {
         token: u32,
@@ -65,16 +78,34 @@ impl WorkerEndpoint {
 // HTTP API payloads
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+struct CreateRequest {
+    max_peers: Option<u8>,
+}
+
 #[derive(Serialize)]
 struct CreateResponse {
     session_token: String,
     join_code: String,
     worker_id: u8,
+    peer_id: u8,
+    max_peers: u8,
 }
 
 #[derive(Serialize)]
 struct JoinResponse {
     session_token: String,
+    peer_id: u8,
+    peer_count: u8,
+    max_peers: u8,
+}
+
+#[derive(Serialize)]
+struct SessionInfoResponse {
+    worker_id: u8,
+    peer_count: u8,
+    max_peers: u8,
+    active: bool,
 }
 
 #[derive(Serialize)]
@@ -89,6 +120,7 @@ struct HealthResponse {
     uptime_secs: u64,
     version: &'static str,
     bpf_steering: bool,
+    max_peers_per_session: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +192,7 @@ fn handle_request(
             uptime_secs: start_time.elapsed().as_secs(),
             version: env!("CARGO_PKG_VERSION"),
             bpf_steering,
+            max_peers_per_session: MAX_PEERS_PER_SESSION,
         })
         .unwrap();
         respond_json(request, 200, body);
@@ -213,14 +246,31 @@ fn handle_request(
         return;
     }
 
-    // ── Delete session: DELETE /sessions/<token> ─────────────────────────
+    // ── Remove single peer: DELETE /sessions/<token>/peer ────────────────
+    if let Some(token_str) = path
+        .strip_prefix("/sessions/")
+        .and_then(|rest| rest.strip_suffix("/peer"))
+    {
+        if method != "DELETE" {
+            respond_error(request, 405, "method not allowed");
+            return;
+        }
+        if token_str.is_empty() || token_str.contains('/') {
+            respond_error(request, 400, "invalid token");
+            return;
+        }
+        handle_disconnect_peer(request, workers, token_str);
+        return;
+    }
+
+    // ── Session info / destroy: GET|DELETE /sessions/<token> ─────────────
     if let Some(token_str) = path.strip_prefix("/sessions/") {
         if !token_str.is_empty() && !token_str.contains('/') {
-            if method != "DELETE" {
-                respond_error(request, 405, "method not allowed");
-                return;
+            match method {
+                "GET" => handle_session_info(request, workers, token_str),
+                "DELETE" => handle_delete_session(request, workers, token_str),
+                _ => respond_error(request, 405, "method not allowed"),
             }
-            handle_delete_session(request, workers, token_str);
             return;
         }
     }
@@ -232,11 +282,42 @@ fn handle_request(
 // Endpoint handlers
 // ---------------------------------------------------------------------------
 
+fn parse_create_max_peers(request: &mut tiny_http::Request) -> Result<u8, (u16, &'static str)> {
+    let mut body = String::new();
+    let mut reader = request.as_reader().take(MAX_REQUEST_BODY_BYTES + 1);
+    if reader.read_to_string(&mut body).is_err() {
+        return Err((400, "failed to read request body"));
+    }
+    if body.len() as u64 > MAX_REQUEST_BODY_BYTES {
+        return Err((413, "request body too large"));
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(MAX_PEERS_PER_SESSION as u8);
+    }
+    let req: CreateRequest =
+        serde_json::from_str(trimmed).map_err(|_| (400, "invalid JSON body"))?;
+    let max_peers = req.max_peers.unwrap_or(MAX_PEERS_PER_SESSION as u8);
+    if (max_peers as usize) < MIN_PEERS_PER_SESSION || (max_peers as usize) > MAX_PEERS_PER_SESSION
+    {
+        return Err((400, SessionError::InvalidMaxPeers.as_str()));
+    }
+    Ok(max_peers)
+}
+
 fn handle_create_session(
-    request: tiny_http::Request,
+    mut request: tiny_http::Request,
     workers: &[WorkerEndpoint],
     next_worker: &mut usize,
 ) {
+    let max_peers = match parse_create_max_peers(&mut request) {
+        Ok(n) => n,
+        Err((status, msg)) => {
+            respond_error(request, status, msg);
+            return;
+        }
+    };
+
     let worker_count = workers.len();
     let start_worker = *next_worker % worker_count;
     *next_worker = next_worker.wrapping_add(1);
@@ -252,6 +333,7 @@ fn handle_create_session(
             let (resp_tx, resp_rx) = mpsc::channel();
             let cmd = WorkerCommand::Create {
                 join_code,
+                max_peers,
                 response_tx: resp_tx,
             };
 
@@ -266,18 +348,21 @@ fn handle_create_session(
                         session_token: protocol::format_token(token),
                         join_code: protocol::format_join_code(join_code),
                         worker_id: protocol::token_worker_id(token),
+                        peer_id: protocol::token_peer_id(token),
+                        max_peers,
                     })
                     .unwrap();
                     respond_json(request, 201, body);
                     return;
                 }
-                Ok(Err(SessionError::JoinCodeCollision)) => {
-                    // Retry with a fresh random join code on the same worker.
-                    continue;
-                }
+                Ok(Err(SessionError::JoinCodeCollision)) => continue,
                 Ok(Err(SessionError::CapacityExceeded)) => {
                     last_error = Some((503, "server session capacity exceeded"));
-                    break; // Try the next worker
+                    break;
+                }
+                Ok(Err(SessionError::InvalidMaxPeers)) => {
+                    respond_error(request, 400, SessionError::InvalidMaxPeers.as_str());
+                    return;
                 }
                 Ok(Err(e)) => {
                     respond_error(request, 500, e.as_str());
@@ -323,9 +408,12 @@ fn handle_join_session(
     }
 
     match resp_rx.recv_timeout(WORKER_REPLY_TIMEOUT) {
-        Ok(Ok(token)) => {
+        Ok(Ok(joined)) => {
             let body = serde_json::to_string(&JoinResponse {
-                session_token: protocol::format_token(token),
+                session_token: protocol::format_token(joined.token),
+                peer_id: joined.peer_id,
+                peer_count: joined.peer_count,
+                max_peers: joined.max_peers,
             })
             .unwrap();
             respond_json(request, 200, body);
@@ -333,8 +421,8 @@ fn handle_join_session(
         Ok(Err(SessionError::JoinCodeNotFound)) => {
             respond_error(request, 404, SessionError::JoinCodeNotFound.as_str());
         }
-        Ok(Err(SessionError::AlreadyActive)) => {
-            respond_error(request, 409, SessionError::AlreadyActive.as_str());
+        Ok(Err(SessionError::SessionFull)) => {
+            respond_error(request, 409, SessionError::SessionFull.as_str());
         }
         Ok(Err(e)) => {
             respond_error(request, 500, e.as_str());
@@ -342,6 +430,88 @@ fn handle_join_session(
         Err(_) => {
             respond_error(request, 504, "worker timeout");
         }
+    }
+}
+
+fn handle_session_info(
+    request: tiny_http::Request,
+    workers: &[WorkerEndpoint],
+    token_str: &str,
+) {
+    let Some(token) = protocol::parse_token(token_str) else {
+        respond_error(request, 400, "invalid token");
+        return;
+    };
+
+    let target_worker = protocol::token_worker_id(token) as usize;
+    if target_worker >= workers.len() {
+        respond_error(request, 404, "session not found");
+        return;
+    }
+
+    let (resp_tx, resp_rx) = mpsc::channel();
+    let cmd = WorkerCommand::Info {
+        token,
+        response_tx: resp_tx,
+    };
+
+    if workers[target_worker].send(cmd).is_err() {
+        respond_error(request, 503, "worker unavailable");
+        return;
+    }
+
+    match resp_rx.recv_timeout(WORKER_REPLY_TIMEOUT) {
+        Ok(Some(info)) => {
+            let body = serde_json::to_string(&SessionInfoResponse {
+                worker_id: info.worker_id,
+                peer_count: info.peer_count,
+                max_peers: info.max_peers,
+                active: info.active,
+            })
+            .unwrap();
+            respond_json(request, 200, body);
+        }
+        Ok(None) => respond_error(request, 404, "session not found"),
+        Err(_) => respond_error(request, 504, "worker timeout"),
+    }
+}
+
+fn handle_disconnect_peer(
+    request: tiny_http::Request,
+    workers: &[WorkerEndpoint],
+    token_str: &str,
+) {
+    let Some(token) = protocol::parse_token(token_str) else {
+        respond_error(request, 400, "invalid token");
+        return;
+    };
+
+    let target_worker = protocol::token_worker_id(token) as usize;
+    if target_worker >= workers.len() {
+        respond_error(request, 404, "peer not found");
+        return;
+    }
+
+    let (resp_tx, resp_rx) = mpsc::channel();
+    let cmd = WorkerCommand::DisconnectPeer {
+        token,
+        response_tx: resp_tx,
+    };
+
+    if workers[target_worker].send(cmd).is_err() {
+        respond_error(request, 503, "worker unavailable");
+        return;
+    }
+
+    match resp_rx.recv_timeout(WORKER_REPLY_TIMEOUT) {
+        Ok(DisconnectOutcome::PeerLeft | DisconnectOutcome::SessionClosed) => {
+            let response = tiny_http::Response::empty(204).with_header(no_store_header());
+            let _ = request.respond(response);
+        }
+        Ok(DisconnectOutcome::NotFound) => {
+            respond_error(request, 404, "peer not found");
+        }
+        Err(_) => respond_error(request, 504, "worker timeout"),
     }
 }
 

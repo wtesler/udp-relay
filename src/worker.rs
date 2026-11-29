@@ -16,7 +16,7 @@ use crate::io::{self, RecvState, SendState, WorkerWakeup};
 use crate::metrics::WorkerMetrics;
 use crate::protocol::{self, PacketHeader, PacketType};
 use crate::ring::WorkerRings;
-use crate::session::{LookupResult, PeerAddr, SessionTable};
+use crate::session::{DisconnectOutcome, LookupResult, PeerAddr, SessionTable};
 use crate::timer::CoarseClock;
 
 /// Maximum control-plane commands drained per worker loop iteration.
@@ -189,10 +189,16 @@ pub fn run_worker(
         // ── 6. Time-based incremental timeout sweep (every 250ms) ────────
         if now_ms.saturating_sub(last_sweep_ms) >= 250 {
             last_sweep_ms = now_ms;
-            let reaped = sessions.sweep_batch(sweep_batch_slots, now_ms);
-            if reaped > 0 {
-                metrics.sessions_expired += reaped as u64;
-                log::debug!("[worker-{}] reaped {} expired sessions", worker_id, reaped);
+            let swept = sessions.sweep_batch(sweep_batch_slots, now_ms);
+            if swept.peers_expired > 0 || swept.sessions_expired > 0 {
+                metrics.peers_expired += swept.peers_expired as u64;
+                metrics.sessions_expired += swept.sessions_expired as u64;
+                log::debug!(
+                    "[worker-{}] timeout sweep evicted {} peer(s), expired {} session(s)",
+                    worker_id,
+                    swept.peers_expired,
+                    swept.sessions_expired
+                );
             }
         }
 
@@ -257,14 +263,24 @@ fn process_local_packet<const ZERO_COPY: bool>(
 ) {
     let slab_key = header.session_index();
     let generation = header.generation();
-    let is_peer_b = header.is_peer_b();
+    let peer_id = header.peer_id();
 
     match header.packet_type {
         PacketType::Data => {
-            match sessions.learn_and_relay(slab_key, generation, is_peer_b, addr, now_ms) {
-                LookupResult::Relay { peer_addr } => {
-                    if !peer_addr.is_none() {
-                        let payload = &data[protocol::HEADER_SIZE..];
+            match sessions.learn_and_relay(slab_key, generation, peer_id, addr, now_ms) {
+                LookupResult::Relay { target_mask, peers } => {
+                    let payload = &data[protocol::HEADER_SIZE..];
+                    let payload_len = payload.len() as u64;
+                    let mut mask = target_mask;
+                    let mut sent_count = 0u64;
+
+                    // Bitmask fan-out: for 2-peer sessions this executes once;
+                    // for N-peer rooms it queues all N-1 peers into one sendmmsg
+                    // batch pointing to the exact same zero-copy recv buffer.
+                    while mask != 0 {
+                        let dst = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let peer_addr = peers[dst];
                         let full = if ZERO_COPY {
                             // SAFETY: Caller guarantees `data` remains valid until `send_batch` flushes.
                             unsafe { send.as_mut().queue_zero_copy(peer_addr, payload) }
@@ -272,34 +288,38 @@ fn process_local_packet<const ZERO_COPY: bool>(
                             send.as_mut().queue(peer_addr, payload)
                         };
                         if full {
-                            flush_send(fd, send, metrics);
+                            flush_send(fd, send.as_mut(), metrics);
                         }
-                        metrics.packets_relayed += 1;
-                        metrics.bytes_relayed += payload.len() as u64;
-                    } else {
-                        metrics.packets_dropped += 1;
+                        sent_count += 1;
                     }
+
+                    metrics.packets_relayed += sent_count;
+                    metrics.bytes_relayed += sent_count * payload_len;
                 }
-                LookupResult::Pending | LookupResult::NotFound => {
+                LookupResult::NoTargets | LookupResult::NotFound => {
                     metrics.packets_dropped += 1;
                 }
             }
         }
         PacketType::Heartbeat => {
-            if sessions.heartbeat(slab_key, generation, is_peer_b, addr, now_ms) {
+            if sessions.heartbeat(slab_key, generation, peer_id, addr, now_ms) {
                 metrics.heartbeats_received += 1;
             } else {
                 metrics.packets_dropped += 1;
             }
         }
-        PacketType::Disconnect => {
-            if sessions.remove_checked(slab_key, generation) {
+        PacketType::Disconnect => match sessions.disconnect_peer(slab_key, generation, peer_id) {
+            DisconnectOutcome::PeerLeft => {
+                metrics.disconnects_received += 1;
+            }
+            DisconnectOutcome::SessionClosed => {
                 metrics.disconnects_received += 1;
                 metrics.sessions_closed += 1;
-            } else {
+            }
+            DisconnectOutcome::NotFound => {
                 metrics.packets_dropped += 1;
             }
-        }
+        },
     }
 }
 
@@ -322,16 +342,18 @@ fn drain_commands(
                 match cmd {
                     WorkerCommand::Create {
                         join_code,
+                        max_peers,
                         response_tx,
                     } => {
-                        let res = sessions.create(join_code, now_ms);
+                        let res = sessions.create(join_code, max_peers, now_ms);
                         if let Ok(token) = res {
                             metrics.sessions_created += 1;
                             log::debug!(
-                                "[worker-{}] created session token={} join_code={}",
+                                "[worker-{}] created session token={} join_code={} max_peers={}",
                                 worker_id,
                                 protocol::format_token(token),
                                 protocol::format_join_code(join_code),
+                                max_peers,
                             );
                         }
                         let _ = response_tx.send(res);
@@ -341,15 +363,28 @@ fn drain_commands(
                         response_tx,
                     } => {
                         let res = sessions.join(join_code, now_ms);
-                        if let Ok(token) = res {
+                        if let Ok(joined) = res {
                             log::debug!(
-                                "[worker-{}] joined session token={} join_code={}",
+                                "[worker-{}] joined session token={} peer_id={} ({}/{}) join_code={}",
                                 worker_id,
-                                protocol::format_token(token),
+                                protocol::format_token(joined.token),
+                                joined.peer_id,
+                                joined.peer_count,
+                                joined.max_peers,
                                 protocol::format_join_code(join_code),
                             );
                         }
                         let _ = response_tx.send(res);
+                    }
+                    WorkerCommand::Info { token, response_tx } => {
+                        let _ = response_tx.send(sessions.info_by_token(token));
+                    }
+                    WorkerCommand::DisconnectPeer { token, response_tx } => {
+                        let outcome = sessions.disconnect_peer_by_token(token);
+                        if outcome == DisconnectOutcome::SessionClosed {
+                            metrics.sessions_closed += 1;
+                        }
+                        let _ = response_tx.send(outcome);
                     }
                     WorkerCommand::Destroy { token, response_tx } => {
                         let removed = sessions.remove_by_token(token);

@@ -8,14 +8,14 @@
 //!  Bytes 5..    : Payload
 //! ```
 //!
-//! The 32-bit session token encodes routing, peer identity, slab index, and an
-//! 8-bit generation tag for ABA / stale-packet protection:
+//! The 32-bit session token encodes worker routing, peer slot (`0..32`),
+//! session slab index, and a 5-bit anti-ABA generation tag:
 //!
 //! ```text
-//!  bits [0..6)   : worker_id   (6 bits  — up to 64 workers)
-//!  bit  [6]      : peer_id     (1 bit   — 0 for peer A, 1 for peer B)
-//!  bits [7..24)  : slab_index  (17 bits — up to 131,072 sessions per worker)
-//!  bits [24..32) : generation  (8 bits  — random/monotonic anti-ABA tag)
+//!  bits [0..6)   : worker_id   (6 bits  — up to 64 workers; read by cBPF)
+//!  bits [6..11)  : peer_id     (5 bits  — up to 32 peers per session: 0..31)
+//!  bits [11..27) : slab_index  (16 bits — up to 65,536 sessions per worker)
+//!  bits [27..32) : generation  (5 bits  — 32-cycle anti-ABA tag)
 //! ```
 
 /// Size of the relay header prepended to every data-plane packet.
@@ -28,20 +28,32 @@ pub const MAX_WORKERS: usize = 1 << WORKER_BITS; // 64
 /// Bitmask for extracting the worker ID from a token.
 pub const WORKER_MASK: u32 = (1 << WORKER_BITS) - 1; // 0x3F
 
-/// Bit position for the peer_id flag (`1 << 6`).
-pub const PEER_BIT: u32 = 1 << WORKER_BITS;
+/// Bit offset of the peer ID field.
+pub const PEER_SHIFT: u32 = WORKER_BITS; // 6
+/// Number of bits reserved for the peer ID inside a token.
+pub const PEER_BITS: u32 = 5;
+/// Minimum peers permitted when configuring a session's `max_peers`.
+pub const MIN_PEERS_PER_SESSION: usize = 2;
+/// Maximum number of concurrent peers in a single session (`0..32`).
+pub const MAX_PEERS_PER_SESSION: usize = 1 << PEER_BITS; // 32
+/// Bitmask for the unshifted peer ID.
+pub const PEER_MASK: u32 = (1 << PEER_BITS) - 1; // 0x1F
 
 /// Bit offset of the slab index field.
-pub const SLAB_SHIFT: u32 = WORKER_BITS + 1; // 7
+pub const SLAB_SHIFT: u32 = PEER_SHIFT + PEER_BITS; // 11
 /// Number of bits reserved for the slab index.
-pub const SLAB_BITS: u32 = 17;
+pub const SLAB_BITS: u32 = 16;
 /// Maximum number of concurrent sessions per worker supported by the token format.
-pub const MAX_SESSIONS_PER_WORKER: usize = 1 << SLAB_BITS; // 131,072
+pub const MAX_SESSIONS_PER_WORKER: usize = 1 << SLAB_BITS; // 65,536
 /// Bitmask for the unshifted slab index.
-pub const SLAB_MASK: u32 = (1 << SLAB_BITS) - 1; // 0x1FFFF
+pub const SLAB_MASK: u32 = (1 << SLAB_BITS) - 1; // 0xFFFF
 
-/// Bit offset of the 8-bit generation tag.
-pub const GEN_SHIFT: u32 = SLAB_SHIFT + SLAB_BITS; // 24
+/// Bit offset of the 5-bit generation tag.
+pub const GEN_SHIFT: u32 = SLAB_SHIFT + SLAB_BITS; // 27
+/// Number of bits reserved for the generation tag.
+pub const GEN_BITS: u32 = 5;
+/// Bitmask for the unshifted generation tag (`0..32`).
+pub const GEN_MASK: u8 = ((1u32 << GEN_BITS) - 1) as u8; // 0x1F
 
 // ---------------------------------------------------------------------------
 // Packet types
@@ -51,11 +63,11 @@ pub const GEN_SHIFT: u32 = SLAB_SHIFT + SLAB_BITS; // 24
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PacketType {
-    /// Normal data relay: strips the 5-byte header and forwards payload to peer.
+    /// Normal data relay: strips the 5-byte header and fans out payload to all other peers.
     Data = 0x01,
     /// Keep-alive heartbeat: learns NAT address and refreshes timeout without relaying.
     Heartbeat = 0x02,
-    /// Graceful disconnect: terminates the session on its owning worker.
+    /// Graceful peer disconnect: removes the sending peer (and closes the session if empty).
     Disconnect = 0x03,
 }
 
@@ -89,19 +101,19 @@ impl PacketHeader {
         token_worker_id(self.token)
     }
 
-    /// Whether this token belongs to the joining peer (Peer B).
+    /// Peer ID (`0..32`) encoded in bits `[6..11)` of the token.
     #[inline]
-    pub fn is_peer_b(&self) -> bool {
-        token_is_peer_b(self.token)
+    pub fn peer_id(&self) -> u8 {
+        token_peer_id(self.token)
     }
 
-    /// Session slab index encoded in bits `[7..24)` of the token.
+    /// Session slab index encoded in bits `[11..27)` of the token.
     #[inline]
     pub fn session_index(&self) -> usize {
         token_session_index(self.token)
     }
 
-    /// Generation tag encoded in bits `[24..32)` of the token.
+    /// Generation tag (`0..32`) encoded in bits `[27..32)` of the token.
     #[inline]
     pub fn generation(&self) -> u8 {
         token_generation(self.token)
@@ -112,40 +124,41 @@ impl PacketHeader {
 // Token helpers
 // ---------------------------------------------------------------------------
 
-/// Build a 32-bit session token from worker ID, peer flag, slab index, and generation tag.
+/// Build a 32-bit session token from worker ID, peer ID (`0..32`), slab index,
+/// and 5-bit generation tag (`0..32`).
 #[inline]
-pub fn make_token(worker_id: u8, is_peer_b: bool, slab_index: u32, generation: u8) -> u32 {
+pub fn make_token(worker_id: u8, peer_id: u8, slab_index: u32, generation: u8) -> u32 {
     debug_assert!((worker_id as u32) <= WORKER_MASK, "worker_id out of range");
+    debug_assert!((peer_id as u32) <= PEER_MASK, "peer_id out of range");
     debug_assert!(slab_index <= SLAB_MASK, "slab_index out of range");
-    let peer_bit = if is_peer_b { PEER_BIT } else { 0 };
-    ((generation as u32) << GEN_SHIFT)
+    (((generation & GEN_MASK) as u32) << GEN_SHIFT)
         | ((slab_index & SLAB_MASK) << SLAB_SHIFT)
-        | peer_bit
+        | (((peer_id as u32) & PEER_MASK) << PEER_SHIFT)
         | ((worker_id as u32) & WORKER_MASK)
 }
 
-/// Extract the owning worker ID from a token.
+/// Extract the owning worker ID (`0..64`) from a token.
 #[inline]
 pub const fn token_worker_id(token: u32) -> u8 {
     (token & WORKER_MASK) as u8
 }
 
-/// Return `true` if `token` belongs to Peer B (the joining peer).
+/// Extract the peer slot ID (`0..32`) from a token.
 #[inline]
-pub const fn token_is_peer_b(token: u32) -> bool {
-    (token & PEER_BIT) != 0
+pub const fn token_peer_id(token: u32) -> u8 {
+    ((token >> PEER_SHIFT) & PEER_MASK) as u8
 }
 
-/// Extract the slab index from a token.
+/// Extract the slab index (`0..65536`) from a token.
 #[inline]
 pub const fn token_session_index(token: u32) -> usize {
     ((token >> SLAB_SHIFT) & SLAB_MASK) as usize
 }
 
-/// Extract the 8-bit generation tag from a token.
+/// Extract the 5-bit generation tag (`0..32`) from a token.
 #[inline]
 pub const fn token_generation(token: u32) -> u8 {
-    (token >> GEN_SHIFT) as u8
+    ((token >> GEN_SHIFT) as u8) & GEN_MASK
 }
 
 /// Parse a hex-encoded token string (with optional `0x`/`0X` prefix).
@@ -179,7 +192,6 @@ pub fn format_token(token: u32) -> String {
 pub fn make_join_code(worker_id: u8, random_u64: u64) -> u64 {
     debug_assert!((worker_id as u32) <= WORKER_MASK, "worker_id out of range");
     let upper = random_u64 & !(WORKER_MASK as u64);
-    // Avoid zero upper bits so join codes always look substantial.
     let upper = if upper == 0 { 1u64 << WORKER_BITS } else { upper };
     upper | ((worker_id as u64) & (WORKER_MASK as u64))
 }
@@ -250,7 +262,7 @@ mod tests {
     fn round_trip_header() {
         let hdr = PacketHeader {
             packet_type: PacketType::Data,
-            token: make_token(7, true, 12_345, 0xAB),
+            token: make_token(7, 29, 12_345, 0x1B),
         };
 
         let mut buf = [0u8; HEADER_SIZE];
@@ -260,30 +272,30 @@ mod tests {
         assert_eq!(decoded, hdr);
         assert_eq!(decoded.packet_type, PacketType::Data);
         assert_eq!(decoded.worker_id(), 7);
-        assert!(decoded.is_peer_b());
+        assert_eq!(decoded.peer_id(), 29);
         assert_eq!(decoded.session_index(), 12_345);
-        assert_eq!(decoded.generation(), 0xAB);
+        assert_eq!(decoded.generation(), 0x1B);
     }
 
     #[test]
     fn token_boundary_values() {
         let max_slab = SLAB_MASK;
-        let token_a = make_token(63, false, max_slab, 0xFF);
-        assert_eq!(token_worker_id(token_a), 63);
-        assert!(!token_is_peer_b(token_a));
-        assert_eq!(token_session_index(token_a), max_slab as usize);
-        assert_eq!(token_generation(token_a), 0xFF);
+        let token_max = make_token(63, 31, max_slab, GEN_MASK);
+        assert_eq!(token_worker_id(token_max), 63);
+        assert_eq!(token_peer_id(token_max), 31);
+        assert_eq!(token_session_index(token_max), max_slab as usize);
+        assert_eq!(token_generation(token_max), GEN_MASK);
 
-        let token_b = make_token(0, true, 0, 0);
-        assert_eq!(token_worker_id(token_b), 0);
-        assert!(token_is_peer_b(token_b));
-        assert_eq!(token_session_index(token_b), 0);
-        assert_eq!(token_generation(token_b), 0);
+        let token_min = make_token(0, 0, 0, 0);
+        assert_eq!(token_worker_id(token_min), 0);
+        assert_eq!(token_peer_id(token_min), 0);
+        assert_eq!(token_session_index(token_min), 0);
+        assert_eq!(token_generation(token_min), 0);
     }
 
     #[test]
     fn token_format_and_parse() {
-        let t = make_token(3, true, 42, 0x5E);
+        let t = make_token(3, 15, 42, 0x1E);
         let s = format_token(t);
         assert!(s.starts_with("0x"));
         assert_eq!(s.len(), 10);
@@ -304,7 +316,6 @@ mod tests {
         assert_eq!(s.len(), 16);
         assert_eq!(parse_join_code(&s), Some(jc));
 
-        // Zero random input still produces non-zero upper bits and preserves worker_id
         let jc_zero = make_join_code(5, 0);
         assert_eq!(join_code_worker_id(jc_zero), 5);
         assert_ne!(jc_zero >> WORKER_BITS, 0);

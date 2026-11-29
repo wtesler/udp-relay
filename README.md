@@ -9,7 +9,8 @@ A high-performance, lock-free, thread-per-core UDP relay server written in Rust,
 - **Lock-Free SPSC Fallback Mesh:** If kernel cBPF steering is unavailable or disabled (`--no-bpf-steering`), automatically falls back to an off-diagonal mesh of wait-free, cache-padded SPSC ring buffers (`N * (N - 1)` rings) with cached producer/consumer cursors and auto-scaled bounded memory.
 - **Zero-Copy Batched Linux Kernel I/O:** Uses heap-pinned `recvmmsg` / `sendmmsg` state with **zero-copy local forwarding** (`sendmmsg` `iovec` pointers reference `recvmmsg` buffers directly without a user-space payload `memcpy`), `MSG_TRUNC` detection, and resilient per-packet error recovery on `sendmmsg`.
 - **Adaptive Idle Strategy:** Busy-spins during active bursts for minimum latency, then parks cleanly in `poll([sock_fd, eventfd])` with ~0% idle CPU usage and instantaneous `eventfd` wakeup for UDP packets, control commands, cross-worker ring traffic, and shutdown signals. Pure `--busy-poll` mode is also available for dedicated bare-metal deployments.
-- **Anti-ABA Generation-Tagged Tokens:** Session tokens embed an 8-bit generation tag verified on every packet (`Data`, `Heartbeat`, `Disconnect`) and `DELETE` call, preventing stale packets or reused slab indices from hijacking new sessions.
+- **N-Peer Room Support (2–32 Peers per Session):** Each session supports up to **32 concurrent peers** (`max_peers` configurable per session via `POST /sessions`), using 32-bit `occupied_mask` / `learned_mask` bitmasks for O(1) membership validation and zero-copy 1-to-(N-1) broadcast fan-out in a single `sendmmsg` batch.
+- **Anti-ABA Generation-Tagged Tokens:** Session tokens embed a 5-bit generation tag verified on every packet (`Data`, `Heartbeat`, `Disconnect`) and control-plane operation, preventing stale packets or reused slab indices from hijacking new sessions.
 - **O(1) Control Plane & Observability:** Decoupled HTTP/JSON API with unpredictable 64-bit worker-routed join codes (zero broadcast), optional Bearer API key authentication, JSON and Prometheus metrics (`/metrics`, `/metrics/prometheus`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## Build Requirements
@@ -48,9 +49,9 @@ All options can be configured via CLI flags or environment variables (CLI flags 
 | `--control` | `RELAY_CONTROL_ADDR` / `PORT` | `0.0.0.0:8080` | HTTP control-plane listen address. |
 | `--workers` | `RELAY_WORKERS` | `max(1, cores - 1)` | Number of data-plane workers (`1..=64`). |
 | `--batch-size` | `RELAY_BATCH_SIZE` | `64` | Max datagrams per `recvmmsg` / `sendmmsg` call (`1..=1024`). |
-| `--timeout` | `RELAY_TIMEOUT` | `30` | Active session inactivity timeout in seconds. |
-| `--pending-timeout` | `RELAY_PENDING_TIMEOUT` | `60` | Pending (unjoined) session timeout in seconds. |
-| `--max-sessions` | `RELAY_MAX_SESSIONS` | `65536` | Hard cap on concurrent sessions per worker (`1..=131072`). |
+| `--timeout` | `RELAY_TIMEOUT` | `30` | Per-peer inactivity timeout (seconds) in active rooms before a silent peer is evicted (deleting the room when the last peer expires). |
+| `--pending-timeout` | `RELAY_PENDING_TIMEOUT` | `60` | Solo/pending session inactivity timeout in seconds before the session is reaped. |
+| `--max-sessions` | `RELAY_MAX_SESSIONS` | `65536` | Hard cap on concurrent sessions per worker (`1..=65536`). |
 | `--recv-buf` | `RELAY_RECV_BUF` | `8MiB` | Requested `SO_RCVBUF` size (supports `K`/`M`/`G`/`KiB`/`MiB`/`GiB`). |
 | `--send-buf` | `RELAY_SEND_BUF` | `8MiB` | Requested `SO_SNDBUF` size (supports `K`/`M`/`G`/`KiB`/`MiB`/`GiB`). |
 | `--idle-spin-us` | `RELAY_IDLE_SPIN_US` | `100` | Microseconds to busy-spin while idle before parking in `poll()`. |
@@ -81,27 +82,40 @@ Always unauthenticated for load-balancer health probes.
 - **Status:** `200 OK`
 - **Response:**
   ```json
-  { "status": "ok", "workers": 4, "uptime_secs": 120, "version": "0.1.0", "bpf_steering": true }
+  { "status": "ok", "workers": 4, "uptime_secs": 120, "version": "0.1.0", "bpf_steering": true, "max_peers_per_session": 32 }
   ```
 
 ### `POST /sessions`
-Creates a new pending session and returns Peer A's session token and a random 64-bit hex join code.
-- **Status:** `201 Created` (or `503 Service Unavailable` if all workers are at `--max-sessions`)
+Creates a new session (Peer 0) and returns a session token and a random 64-bit hex join code.
+- **Optional Request Body:** `{ "max_peers": 8 }` (`2..=32`, defaults to `32`)
+- **Status:** `201 Created` (`400 Bad Request` for invalid `max_peers`, `503 Service Unavailable` if all workers are at `--max-sessions`)
 - **Response:**
   ```json
-  { "session_token": "0x5a000000", "join_code": "8f3c91a4b2e07100", "worker_id": 0 }
+  { "session_token": "0x58000000", "join_code": "8f3c91a4b2e07100", "worker_id": 0, "peer_id": 0, "max_peers": 32 }
   ```
 
 ### `POST /sessions/<join_code>/join`
-Joins a pending session and returns Peer B's session token. Routed in O(1) to the owning worker via the join code.
-- **Status:** `200 OK` (`400 Bad Request` for malformed code, `404 Not Found` if unknown/expired/already joined)
+Joins an existing session and allocates the next available `peer_id` (`0..max_peers`). Routed in O(1) to the owning worker via the join code. Remains joinable whenever `peer_count < max_peers`.
+- **Status:** `200 OK` (`400 Bad Request` for malformed code, `404 Not Found` if unknown/expired, `409 Conflict` if the session is full)
 - **Response:**
   ```json
-  { "session_token": "0x5a000040" }
+  { "session_token": "0x58000040", "peer_id": 1, "peer_count": 2, "max_peers": 32 }
   ```
 
+### `GET /sessions/<token>`
+Returns live room status for any valid session token.
+- **Status:** `200 OK` or `404 Not Found`
+- **Response:**
+  ```json
+  { "worker_id": 0, "peer_count": 4, "max_peers": 32, "active": true }
+  ```
+
+### `DELETE /sessions/<token>/peer`
+Removes only the single peer encoded in `<token>` (closing the session if it was the last remaining peer).
+- **Status:** `204 No Content` (empty body), `400 Bad Request`, or `404 Not Found`
+
 ### `DELETE /sessions/<token>`
-Immediately destroys a session on its owning worker (validating worker ID and generation tag).
+Immediately destroys the entire session (all peers) on its owning worker (validating worker ID and generation tag).
 - **Status:** `204 No Content` (empty body), `400 Bad Request`, or `404 Not Found`
 
 ### `GET /metrics` & `GET /metrics/prometheus`
@@ -123,17 +137,17 @@ Every UDP packet sent to the relay must begin with a **5-byte header** (maximum 
 
 | Byte | Type | Behavior |
 |------|------|----------|
-| `0x01` | **Data** | Learns/updates sender's NAT endpoint, refreshes timeout, strips the 5-byte header, and forwards payload to the peer. |
-| `0x02` | **Heartbeat** | Learns/updates sender's NAT endpoint (including Peer A while pending) and refreshes timeout without forwarding anything to the peer. |
-| `0x03` | **Disconnect** | Routed to the owning worker, validates generation tag, and immediately closes the session. |
+| `0x01` | **Data** | Learns/updates sender's NAT endpoint, refreshes timeout, strips the 5-byte header, and fans out the payload to every other learned peer in the session (`1` peer in 2-peer mode, up to `31` peers in a 32-peer room). |
+| `0x02` | **Heartbeat** | Learns/updates sender's NAT endpoint and refreshes timeout without forwarding anything to other peers. |
+| `0x03` | **Disconnect** | Routed to the owning worker, validates generation & membership, removes the sending peer from the session, and destroys the session if no peers remain. |
 
 ### 32-bit Session Token Layout
 
 ```text
- bits [0..6)   : worker_id   (6 bits  — up to 64 workers)
- bit  [6]      : peer_id     (1 bit   — 0 = Peer A, 1 = Peer B)
- bits [7..24)  : slab_index  (17 bits — up to 131,072 sessions/worker)
- bits [24..32) : generation  (8 bits  — anti-ABA generation tag)
+ bits [0..6)   : worker_id   (6 bits  — up to 64 workers; read by cBPF)
+ bits [6..11)  : peer_id     (5 bits  — up to 32 peers per session: 0..31)
+ bits [11..27) : slab_index  (16 bits — up to 65,536 sessions/worker)
+ bits [27..32) : generation  (5 bits  — 32-cycle anti-ABA tag)
 ```
 
 ### NAT Traversal & Rebinding

@@ -42,6 +42,8 @@ pub struct WorkerMetrics {
     pub sessions_created: u64,
     /// Cumulative sessions reaped by the timeout sweeper.
     pub sessions_expired: u64,
+    /// Cumulative individual peers evicted due to inactivity timeout.
+    pub peers_expired: u64,
     /// Cumulative sessions closed via Disconnect packet or control-plane DELETE.
     pub sessions_closed: u64,
     /// Number of `recvmmsg` syscalls that returned >= 1 packet.
@@ -81,6 +83,7 @@ pub struct AggregateMetrics {
     pub sessions_pending: u64,
     pub sessions_created: u64,
     pub sessions_expired: u64,
+    pub peers_expired: u64,
     pub sessions_closed: u64,
     pub recv_syscalls: u64,
     pub send_syscalls: u64,
@@ -110,6 +113,7 @@ impl AggregateMetrics {
             sessions_pending: 0,
             sessions_created: 0,
             sessions_expired: 0,
+            peers_expired: 0,
             sessions_closed: 0,
             recv_syscalls: 0,
             send_syscalls: 0,
@@ -133,6 +137,7 @@ impl AggregateMetrics {
             agg.sessions_pending += w.sessions_pending as u64;
             agg.sessions_created += w.sessions_created;
             agg.sessions_expired += w.sessions_expired;
+            agg.peers_expired += w.peers_expired;
             agg.sessions_closed += w.sessions_closed;
             agg.recv_syscalls += w.recv_syscalls;
             agg.send_syscalls += w.send_syscalls;
@@ -186,6 +191,7 @@ impl AggregateMetrics {
         gauge!("udp_relay_sessions_pending", "Currently pending sessions awaiting joiner.", self.sessions_pending);
         counter!("udp_relay_sessions_created_total", "Total sessions created.", self.sessions_created);
         counter!("udp_relay_sessions_expired_total", "Total sessions expired by timeout.", self.sessions_expired);
+        counter!("udp_relay_peers_expired_total", "Total individual peers evicted by timeout.", self.peers_expired);
         counter!("udp_relay_sessions_closed_total", "Total sessions explicitly closed.", self.sessions_closed);
         counter!("udp_relay_recv_syscalls_total", "Total non-empty recvmmsg syscalls.", self.recv_syscalls);
         counter!("udp_relay_send_syscalls_total", "Total sendmmsg syscalls.", self.send_syscalls);

@@ -647,3 +647,107 @@ fn perf_concurrent_sessions_fanout() {
     assert!(!all_rtts.is_empty());
     assert!(total_dropped < total_sent / 5);
 }
+
+/// Benchmarks 32-peer room fan-out: 1 sender broadcasts a 64B packet to all 31
+/// other peers in the room in a single zero-copy `sendmmsg` batch.
+#[test]
+fn perf_32_peer_room_broadcast() {
+    const PEERS: usize = 32;
+    const PAYLOAD_LEN: usize = 64;
+    let rounds = env_u32("PERF_PINGS", 200);
+
+    let srv = RelayServer::start(perf_config(4)).unwrap();
+    let data_addr = srv.data_addr();
+    let control_addr = srv.control_addr().to_string();
+    wait_for_health(&control_addr);
+
+    let (status, body) = http_req("POST", &control_addr, "/sessions", None).unwrap();
+    assert_eq!(status, 201);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let join_code = v["join_code"].as_str().unwrap().to_string();
+    let sender_token = protocol::parse_token(v["session_token"].as_str().unwrap()).unwrap();
+
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender
+        .send_to(&build_packet(PacketType::Heartbeat, sender_token, &[]), data_addr)
+        .unwrap();
+
+    let mut receivers = Vec::with_capacity(PEERS - 1);
+    for _ in 1..PEERS {
+        let (st, b) = http_req(
+            "POST",
+            &control_addr,
+            &format!("/sessions/{join_code}/join"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        let tok = protocol::parse_token(
+            serde_json::from_str::<Value>(&b).unwrap()["session_token"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+        sock.send_to(&build_packet(PacketType::Heartbeat, tok, &[]), data_addr)
+            .unwrap();
+        receivers.push(sock);
+    }
+    thread::sleep(Duration::from_millis(60));
+
+    let pkt = build_packet(PacketType::Data, sender_token, &[0x77u8; PAYLOAD_LEN]);
+    let mut buf = [0u8; 256];
+    let mut fanout_latencies = Vec::with_capacity(rounds as usize);
+
+    // Warmup
+    for _ in 0..10 {
+        sender.send_to(&pkt, data_addr).unwrap();
+        for r in &receivers {
+            let _ = r.recv_from(&mut buf).unwrap();
+        }
+    }
+
+    // Measure full 31-way broadcast completion time (from send until all 31 peers receive)
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        sender.send_to(&pkt, data_addr).unwrap();
+        for r in &receivers {
+            let (n, _) = r.recv_from(&mut buf).unwrap();
+            assert_eq!(n, PAYLOAD_LEN);
+        }
+        fanout_latencies.push(t0.elapsed());
+    }
+    let elapsed = start.elapsed();
+    let metrics = srv.shutdown();
+
+    let s = compute_latency(&fanout_latencies);
+    let total_relayed = rounds * (PEERS as u32 - 1);
+    let pps = total_relayed as f64 / elapsed.as_secs_f64().max(1e-9);
+    let avg_send_batch = metrics.packets_relayed as f64 / metrics.send_syscalls.max(1) as f64;
+    let border = "═".repeat(62);
+
+    eprintln!("\n╔{border}╗");
+    eprintln!("║  {:<59} ║", "32-Peer Room Broadcast Fan-out (1 -> 31 peers, zero-copy)");
+    eprintln!("╠{border}╣");
+    eprintln!(
+        "║  Broadcasts : {:<46} ║",
+        format!("{rounds} x 31 peers = {total_relayed} relayed pkts (0.00% loss)")
+    );
+    eprintln!(
+        "║  Throughput : {:<46} ║",
+        format!("{pps:.0} relayed pkt/s (send batch: {avg_send_batch:.1} pkt/sys)")
+    );
+    eprintln!("╠{border}╣");
+    eprintln!("║  {:<59} ║", "Full 31-Peer Fan-out Completion Latency (all 31 received)");
+    eprintln!("║    min    : {:>8.1} µs                                      ║", s.min_us);
+    eprintln!("║    p50    : {:>8.1} µs                                      ║", s.p50_us);
+    eprintln!("║    p95    : {:>8.1} µs                                      ║", s.p95_us);
+    eprintln!("║    p99    : {:>8.1} µs                                      ║", s.p99_us);
+    eprintln!("║    max    : {:>8.1} µs                                      ║", s.max_us);
+    eprintln!("╚{border}╝");
+
+    assert_eq!(metrics.packets_relayed, (rounds as u64 + 10) * 31);
+    assert_eq!(metrics.packets_forwarded_out, 0);
+}
